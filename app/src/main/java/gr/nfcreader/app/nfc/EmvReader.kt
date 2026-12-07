@@ -20,6 +20,7 @@ object EmvReader {
     private class Session(val iso: IsoDep) {
         val log = ArrayList<String>()
         val responses = ArrayList<ByteArray>()
+        val named = ArrayList<Pair<String, ByteArray>>()
         val tags = LinkedHashMap<Int, ByteArray>()
 
         fun tx(name: String, apdu: ByteArray): ByteArray {
@@ -32,6 +33,7 @@ object EmvReader {
                 if (r.size > 2) {
                     val body = r.copyOf(r.size - 2)
                     responses += body
+                    named += name to body
                     Tlv.flatten(Tlv.parse(body)).filter { !it.constructed }.forEach { n -> tags.putIfAbsent(n.tag, n.value) }
                 }
                 // 61xx: η κάρτα έχει κι άλλα δεδομένα → GET RESPONSE
@@ -130,7 +132,7 @@ object EmvReader {
         val label = (s.tags[0x9F12] ?: s.tags[0x50])?.let { Tlv.printable(it) } ?: main.label
         if (lostLate) notes += "Η επαφή χάθηκε πριν ολοκληρωθούν οι πρόσθετες πληροφορίες. Τα βασικά στοιχεία είναι πλήρη· για τα υπόλοιπα ακουμπήστε ξανά και κρατήστε την κάρτα ακίνητη 2–3 δευτερόλεπτα."
         if (holder == null) notes += "Πολλές τράπεζες δεν γράφουν πλέον το όνομα του κατόχου στο chip (για ασφάλεια)."
-        notes += "CVV και PIN δεν υπάρχουν στο chip. Ο πλήρης αριθμός κάρτας δεν εμφανίζεται για λόγους ασφαλείας."
+        notes += "Το CVV και το PIN δεν υπάρχουν στο chip (το CVV είναι μόνο τυπωμένο στην κάρτα). Ο πλήρης αριθμός εμφανίζεται μόνο με το κουμπί «Εμφάνιση πλήρους αριθμού» και δεν μπαίνει σε PDF ή αντιγραφή."
         if (pinTries == 0) notes += "Το PIN είναι κλειδωμένο (0 προσπάθειες) – επικοινωνήστε με την τράπεζα."
         return ReadResult.PaymentCard(
             scheme = label ?: schemeFromPan(pan),
@@ -141,10 +143,59 @@ object EmvReader {
             transactions = transactions,
             pinTriesLeft = pinTries,
             notes = notes,
-            sections = sections(s.responses, iso) + listOfNotNull(cplc) +
+            fullPan = pan.chunked(4).joinToString(" "),
+            sections = listOfNotNull(serviceCodeSection(s)) + sections(s.responses, iso) + listOfNotNull(cplc) +
+                Section("Όλες οι απαντήσεις της κάρτας (αναλυτικά)", s.named.map { (n, b) ->
+                    Field(n, if (TagNames.isTlv(b)) TagNames.tree(b, EMV_TEMPLATES + NAMES, HIDDEN) else Tlv.hex(b.copyOf(minOf(b.size, 64))), "APDU")
+                }, "Κάθε απάντηση αναλυμένη σε πεδία. Κρυφά μένουν μόνο ο αριθμός (δείτε το κουμπί «Εμφάνιση») και τα δεδομένα ταινίας/κρυπτογράμματα.") +
                 Section("Καταγραφή επικοινωνίας με την κάρτα", s.log.mapIndexed { i, l -> Field("Εντολή ${i + 1}", l, "APDU") },
                     "Μόνο ονόματα εντολών, κωδικοί απάντησης και χρόνοι – όχι δεδομένα."),
         )
+    }
+
+    private val EMV_TEMPLATES = mapOf(
+        0x6F to "FCI (περιγραφή εφαρμογής)", 0xA5 to "FCI – ιδιοκτησιακά", 0xBF0C to "FCI – δεδομένα εκδότη", 0x61 to "Εφαρμογή",
+        0x70 to "Εγγραφή (record)", 0x77 to "Απάντηση GPO", 0x80 to "Απάντηση GPO (μορφή 1)", 0x5A to "Αριθμός κάρτας (PAN)", 0x57 to "Δεδομένα ταινίας 2",
+        0x9F26 to "Κρυπτόγραμμα εφαρμογής", 0x9F10 to "Δεδομένα εκδότη (IAD)", 0x9F4B to "Υπογεγραμμένα δυναμικά δεδομένα",
+    )
+
+    /** Service code (3 ψηφία): από την ετικέτα 5F30 ή από τα δεδομένα ταινίας μετά τη λήξη. */
+    private fun serviceCodeSection(s: Session): Section? {
+        val code = s.tags[0x5F30]?.let { Tlv.hex(it, "").takeLast(3) }
+            ?: s.tags[0x57]?.let { Tlv.hex(it, "").substringAfter('D', "") }?.takeIf { it.length >= 7 }?.substring(4, 7)
+            ?: return null
+        if (code.length != 3 || !code.all { it.isDigit() }) return null
+        val d1 = when (code[0]) {
+            '1' -> "Διεθνής χρήση"
+            '2' -> "Διεθνής χρήση, με chip (το chip προτιμάται από την ταινία)"
+            '5' -> "Μόνο εγχώρια χρήση (εκτός ειδικών συμφωνιών)"
+            '6' -> "Μόνο εγχώρια χρήση, με chip"
+            '7' -> "Ιδιωτική κάρτα (π.χ. καταστήματος), χωρίς διεθνή χρήση"
+            '9' -> "Δοκιμαστική κάρτα"
+            else -> "Κωδικός ${code[0]}"
+        }
+        val d2 = when (code[1]) {
+            '0' -> "Κανονική έγκριση συναλλαγών"
+            '2' -> "Έγκριση πάντα online από την τράπεζα"
+            '4' -> "Έγκριση online από την τράπεζα (εκτός ειδικών συμφωνιών)"
+            else -> "Κωδικός ${code[1]}"
+        }
+        val d3 = when (code[2]) {
+            '0' -> "Χωρίς περιορισμούς – απαιτείται PIN"
+            '1' -> "Χωρίς περιορισμούς"
+            '2' -> "Μόνο αγορές (όχι ανάληψη μετρητών)"
+            '3' -> "Μόνο ATM – απαιτείται PIN"
+            '4' -> "Μόνο ανάληψη μετρητών"
+            '5' -> "Μόνο αγορές – απαιτείται PIN"
+            '6' -> "Χωρίς περιορισμούς – PIN όπου υπάρχει πληκτρολόγιο"
+            '7' -> "Μόνο αγορές – PIN όπου υπάρχει πληκτρολόγιο"
+            else -> "Κωδικός ${code[2]}"
+        }
+        return Section("Κανόνες χρήσης κάρτας (service code $code)", listOf(
+            Field("1ο ψηφίο (${code[0]}) – περιοχή χρήσης", d1, "Service code"),
+            Field("2ο ψηφίο (${code[1]}) – έγκριση", d2, "Service code"),
+            Field("3ο ψηφίο (${code[2]}) – επιτρεπόμενες χρήσεις / PIN", d3, "Service code"),
+        ), "Ο κωδικός ορίζει πού και πώς επιτρέπεται να χρησιμοποιηθεί η κάρτα. Δεν είναι μυστικός και δεν επιτρέπει χρήση της κάρτας.")
     }
 
     private fun hasPan(s: Session) = panOf(s) != null

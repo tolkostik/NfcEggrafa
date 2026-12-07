@@ -61,6 +61,8 @@ sealed interface ReadResult {
         val pinTriesLeft: Int?,
         val notes: List<String>,
         val sections: List<Section> = emptyList(),
+        /** Πλήρης αριθμός: μόνο στη μνήμη, εμφανίζεται μόνο αν το ζητήσει ο χρήστης, δεν εξάγεται σε PDF/κείμενο. */
+        val fullPan: String? = null,
     ) : ReadResult
 
     /** Chip που δεν υποστηρίζεται: μόνο τεχνικά στοιχεία, ΚΑΝΕΝΑ μη επιβεβαιωμένο προσωπικό δεδομένο. */

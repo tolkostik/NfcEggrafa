@@ -359,7 +359,12 @@ private fun FieldRow(f: Field) {
                 modifier = Modifier.weight(1f))
             Text(f.source, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
         }
-        SelectionContainer { Text(f.value, style = MaterialTheme.typography.bodyLarge) }
+        val mono = f.source == "APDU" || f.source == "TLV"
+        SelectionContainer {
+            if (mono) Text(f.value, fontFamily = FontFamily.Monospace, fontSize = 11.sp, lineHeight = 14.sp,
+                modifier = Modifier.horizontalScroll(rememberScrollState()))
+            else Text(f.value, style = MaterialTheme.typography.bodyLarge)
+        }
     }
 }
 
@@ -469,7 +474,11 @@ private fun PaymentResult(r: ReadResult.PaymentCard) {
                 Text(r.scheme, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
             }
             Spacer(Modifier.height(8.dp))
-            FieldRow(Field("Αριθμός κάρτας (καλυμμένος)", r.maskedPan, "EMV"))
+            var reveal by remember(r) { mutableStateOf(false) }
+            FieldRow(Field(if (reveal) "Αριθμός κάρτας" else "Αριθμός κάρτας (καλυμμένος)", if (reveal) r.fullPan ?: r.maskedPan else r.maskedPan, "EMV"))
+            if (r.fullPan != null) TextButton(onClick = { reveal = !reveal }) {
+                Text(if (reveal) "Απόκρυψη αριθμού" else "Εμφάνιση πλήρους αριθμού")
+            }
             FieldRow(Field("Λήξη", r.expiry ?: "Δεν δόθηκε", "EMV"))
             FieldRow(Field("Κάτοχος", r.holder ?: "Δεν είναι αποθηκευμένος στο chip", "EMV"))
             if (r.applications.isNotEmpty()) FieldRow(Field("Εφαρμογές", r.applications.joinToString("\n"), "EMV"))
@@ -549,7 +558,7 @@ private fun ImagesCard(images: List<NamedImage>) {
 @Composable
 private fun RawFilesCard(files: List<RawFile>) {
     if (files.isEmpty()) return
-    Expandable("Ακατέργαστα δεδομένα chip (${files.size} αρχεία)") {
+    Expandable("Όλα τα δεδομένα του chip αναλυτικά (${files.size} αρχεία)") {
         Text("Τα bytes ακριβώς όπως τα έδωσε το chip (hex). Χρήσιμα για τεχνικό έλεγχο.",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         files.forEach { f -> RawFileItem(f) }
@@ -569,7 +578,20 @@ private fun RawFileItem(f: RawFile) {
             Icon(if (open) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore, null)
         }
         if (open) {
-            Text(Tlv.dump(f.bytes, 4096), fontFamily = FontFamily.Monospace, fontSize = 9.sp, lineHeight = 11.sp,
+            val tlv = remember(f) { gr.nfcreader.app.nfc.TagNames.isTlv(f.bytes) }
+            var analysed by remember(f) { mutableStateOf(tlv) }
+            if (tlv) Row {
+                TextButton(onClick = { analysed = true }, enabled = !analysed) { Text("Ανάλυση") }
+                TextButton(onClick = { analysed = false }, enabled = analysed) { Text("Hex") }
+            }
+            if (analysed) {
+                val tree = remember(f) { gr.nfcreader.app.nfc.TagNames.tree(f.bytes) }
+                SelectionContainer {
+                    Text(tree, fontFamily = FontFamily.Monospace, fontSize = 10.sp, lineHeight = 13.sp,
+                        modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(6.dp))
+                            .horizontalScroll(rememberScrollState()).padding(8.dp))
+                }
+            } else Text(Tlv.dump(f.bytes, 4096), fontFamily = FontFamily.Monospace, fontSize = 9.sp, lineHeight = 11.sp,
                 modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(6.dp))
                     .horizontalScroll(rememberScrollState()).padding(8.dp))
             TextButton(onClick = { clip.setText(AnnotatedString(Tlv.hex(f.bytes, ""))) }) {

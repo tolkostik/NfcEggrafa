@@ -59,7 +59,7 @@ object Export {
                 sections(r.sections)
                 out += Line.Heading("Ομάδες δεδομένων"); r.dataGroups.forEach { out += Line.Plain("• $it") }
                 r.warnings.forEach { out += Line.Plain("• $it") }
-                if (includeRaw) r.rawFiles.forEach { out += Line.Heading("${it.name} – ${it.description} (${it.bytes.size} bytes)"); out += Line.Mono(gr.nfcreader.app.nfc.Tlv.dump(it.bytes, 2048)) }
+                if (includeRaw) r.rawFiles.forEach { out += Line.Heading("${it.name} – ${it.description} (${it.bytes.size} bytes)"); out += Line.Mono(if (gr.nfcreader.app.nfc.TagNames.isTlv(it.bytes)) gr.nfcreader.app.nfc.TagNames.tree(it.bytes, maxLines = 150) else gr.nfcreader.app.nfc.Tlv.dump(it.bytes, 2048)) }
             }
             is ReadResult.PaymentCard -> {
                 out += Line.Title(r.scheme)
@@ -81,7 +81,7 @@ object Export {
                 r.uid?.let { out += Line.Kv("UID", it) }
                 fields(r.technical)
                 sections(r.sections)
-                if (includeRaw) r.rawFiles.forEach { out += Line.Heading("${it.name} – ${it.description} (${it.bytes.size} bytes)"); out += Line.Mono(gr.nfcreader.app.nfc.Tlv.dump(it.bytes, 2048)) }
+                if (includeRaw) r.rawFiles.forEach { out += Line.Heading("${it.name} – ${it.description} (${it.bytes.size} bytes)"); out += Line.Mono(if (gr.nfcreader.app.nfc.TagNames.isTlv(it.bytes)) gr.nfcreader.app.nfc.TagNames.tree(it.bytes, maxLines = 150) else gr.nfcreader.app.nfc.Tlv.dump(it.bytes, 2048)) }
             }
         }
         out += Line.Plain("Δημιουργήθηκε από την εφαρμογή «Έγγραφα NFC» (τοπική ανάγνωση, χωρίς internet).")

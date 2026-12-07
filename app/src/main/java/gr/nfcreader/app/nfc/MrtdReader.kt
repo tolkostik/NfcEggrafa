@@ -212,6 +212,7 @@ class MrtdReader(
             else -> "Έγγραφο ICAO (${mrz.documentCode.trim()})"
         }
         addDerived(mrz, fields)
+        runCatching { gr.nfcreader.app.mrz.MrzBreakdown.section(mrz.toString()) }.getOrNull()?.let { sections.add(0, it) }
         efDirBytes?.let { b ->
             val apps = Tlv.parse(b).filter { it.tag == 0x61 }.map { app ->
                 val aid = app.children.firstOrNull { it.tag == 0x4F }?.value?.let { Tlv.hex(it, "") }
