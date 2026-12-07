@@ -48,7 +48,7 @@ class MainActivity : ComponentActivity() {
             val extras = Bundle().apply { putInt(NfcAdapter.EXTRA_READER_PRESENCE_CHECK_DELAY, 10000) }
             a.enableReaderMode(
                 this,
-                { tag: Tag -> vm.onTag(tag) },
+                { tag: Tag -> vm.onTag(tag, blocking = true) },
                 NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_NFC_B or NfcAdapter.FLAG_READER_NFC_F or
                     NfcAdapter.FLAG_READER_NFC_V or NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK,
                 extras,

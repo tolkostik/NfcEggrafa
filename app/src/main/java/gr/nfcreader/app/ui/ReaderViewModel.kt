@@ -42,7 +42,7 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setKey(key: AccessKey?) = _state.update { it.copy(key = key, screen = if (it.screen is Screen.Error) Screen.Home else it.screen) }
 
-    fun home() = _state.update { it.copy(screen = Screen.Home) }
+    fun home() { lostStreak = 0; _state.update { it.copy(screen = Screen.Home) } }
 
     /** Σβήνει από τη μνήμη τα αποτελέσματα και το κλειδί. */
     fun wipe() = _state.update { UiState() }
@@ -81,53 +81,67 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Καλείται από το NFC (νήμα παρασκηνίου) μόλις ακουμπήσει έγγραφο/κάρτα. */
-    fun onTag(tag: Tag) {
+    @Volatile private var generation = 0
+    @Volatile private var lostStreak = 0
+
+    /**
+     * Καλείται μόλις ακουμπήσει έγγραφο/κάρτα.
+     * blocking = true: από τον reader-mode callback. Η ανάγνωση γίνεται ΟΛΗ μέσα στον callback,
+     * γιατί σε ορισμένα κινητά (π.χ. Xiaomi/HyperOS, Android 16) μόλις επιστρέψει ο callback
+     * το NFC ξαναξεκινά την αναζήτηση καρτών και η σύνδεση κόβεται («Tag is out of date»).
+     */
+    fun onTag(tag: Tag, blocking: Boolean = false) {
         if (busy) return
         busy = true
+        if (blocking) process(tag) else viewModelScope.launch(Dispatchers.IO) { process(tag) }
+    }
+
+    private fun process(tag: Tag) {
+        val gen = ++generation
         lastStep = ""; kind = "—"
         val started = System.currentTimeMillis()
-        viewModelScope.launch(Dispatchers.IO) {
-            var attempts = 0
-            var iso: IsoDep? = null
-            try {
-                iso = IsoDep.get(tag)
-                if (iso == null) {
-                    kind = "OTHER"
-                    progress("Ανάγνωση chip…", 0.3f)
-                    show(Screen.Result(OtherTagReader.read(tag, null)))
-                    return@launch
-                }
-                val dep: IsoDep = iso
-                // Έως 3 προσπάθειες: αν χαθεί στιγμιαία η επαφή αλλά η κάρτα είναι ακόμα εκεί,
-                // επανασύνδεση και ανάγνωση από την αρχή, χωρίς να χρειαστεί νέο άγγιγμα.
-                while (true) {
-                    attempts++
-                    try {
-                        if (!dep.isConnected) dep.connect()
-                        dep.timeout = 15_000
-                        show(readOnce(tag, dep))
-                        break
-                    } catch (e: Exception) {
-                        if (e is MrtdReader.AccessDenied || !isLost(e) || attempts >= 3) throw e
-                        progress("Η επαφή χάθηκε – επανασύνδεση (προσπάθεια ${attempts + 1}/3)…", 0.05f)
-                        runCatching { dep.close() }
-                        Thread.sleep(400)
+        var iso: IsoDep? = null
+        try {
+            iso = IsoDep.get(tag)
+            if (iso == null) {
+                kind = "OTHER"
+                progress("Ανάγνωση chip…", 0.3f)
+                show(Screen.Result(OtherTagReader.read(tag, null)))
+                lostStreak = 0
+                return
+            }
+            iso.connect()
+            iso.timeout = 15_000
+            show(readOnce(tag, iso))
+            lostStreak = 0
+        } catch (e: MrtdReader.AccessDenied) {
+            show(Screen.Error(e.message ?: "", needsKey = true))
+        } catch (e: Exception) {
+            val diag = diagnostics(e, iso, tag, lostStreak + 1, started)
+            when {
+                isLost(e) -> {
+                    lostStreak++
+                    if (lostStreak >= 4) {
+                        lostStreak = 0
+                        show(Screen.Error(LOST_HELP, diagnostics = diag))
+                    } else {
+                        // Αν η κάρτα είναι ακόμα εκεί, το κινητό την ξαναεντοπίζει μόνο του και η ανάγνωση ξαναρχίζει.
+                        progress("Η επαφή χάθηκε – κρατήστε την κάρτα ακίνητη, ξαναδιαβάζεται αυτόματα (${lostStreak}/3)…", 0.02f)
+                        viewModelScope.launch {
+                            kotlinx.coroutines.delay(3000)
+                            if (generation == gen && _state.value.screen is Screen.Reading) {
+                                lostStreak = 0
+                                show(Screen.Error(LOST_HELP, diagnostics = diag))
+                            }
+                        }
                     }
                 }
-            } catch (e: MrtdReader.AccessDenied) {
-                show(Screen.Error(e.message ?: "", needsKey = true))
-            } catch (e: Exception) {
-                val diag = diagnostics(e, iso, tag, attempts, started)
-                when {
-                    isLost(e) -> show(Screen.Error(LOST_HELP, diagnostics = diag))
-                    e is IOException -> show(Screen.Error("Πρόβλημα επικοινωνίας με το chip (${e.message ?: e.javaClass.simpleName}). Δοκιμάστε ξανά, χωρίς θήκη και πιο σταθερά.", diagnostics = diag))
-                    else -> show(Screen.Error("Η ανάγνωση απέτυχε: ${e.message ?: e.javaClass.simpleName}", diagnostics = diag))
-                }
-            } finally {
-                runCatching { iso?.close() }
-                busy = false
+                e is IOException -> show(Screen.Error("Πρόβλημα επικοινωνίας με το chip (${e.message ?: e.javaClass.simpleName}). Δοκιμάστε ξανά, χωρίς θήκη και πιο σταθερά.", diagnostics = diag))
+                else -> show(Screen.Error("Η ανάγνωση απέτυχε: ${e.message ?: e.javaClass.simpleName}", diagnostics = diag))
             }
+        } finally {
+            runCatching { iso?.close() }
+            busy = false
         }
     }
 
@@ -136,7 +150,7 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
         append("Συσκευή: ${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})\n")
         append("Είδος chip: $kind · Τεχνολογίες: ${Detector.techs(tag).joinToString(",")}\n")
         append("Τελευταίο βήμα: ${lastStep.ifEmpty { "—" }}\n")
-        append("Χρόνος μέχρι το σφάλμα: ${System.currentTimeMillis() - started} ms · Προσπάθειες: $attempts\n")
+        append("Χρόνος μέχρι το σφάλμα: ${System.currentTimeMillis() - started} ms · Συνεχόμενες απώλειες: $attempts · Τρόπος: reader callback\n")
         iso?.let {
             append("ISO-DEP: max ${runCatching { it.maxTransceiveLength }.getOrDefault(-1)} bytes · extended ${runCatching { it.isExtendedLengthApduSupported }.getOrDefault(false)}")
             append(" · hist ${it.historicalBytes?.joinToString("") { b -> "%02X".format(b) } ?: "—"}\n")
