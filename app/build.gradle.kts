@@ -92,7 +92,6 @@ dependencies {
     // Φωτογραφίες JPEG 2000 από το chip
     implementation("dev.keiji.jp2:jp2-android:1.0.5")
     // Κάρτες πληρωμών EMV (contactless)
-    implementation("com.github.devnied.emvnfccard:library:3.0.1")
 
     // Ανάγνωση MRZ με την κάμερα (μοντέλο μέσα στο APK – δουλεύει χωρίς internet)
     implementation("com.google.mlkit:text-recognition:16.0.1")

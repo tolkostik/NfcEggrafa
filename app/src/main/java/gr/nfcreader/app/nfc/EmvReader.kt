@@ -1,161 +1,273 @@
 package gr.nfcreader.app.nfc
 
 import android.nfc.tech.IsoDep
-import com.github.devnied.emvnfccard.exception.CommunicationException
-import com.github.devnied.emvnfccard.parser.EmvTemplate
-import com.github.devnied.emvnfccard.parser.IProvider
 import java.io.IOException
+import java.security.SecureRandom
 import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 /**
- * Ανάγνωση κάρτας πληρωμών (EMV contactless) – μόνο τα δημόσια στοιχεία που δίνει η ίδια η κάρτα
- * σε κάθε τερματικό. Ο αριθμός κάρτας εμφανίζεται ΚΑΛΥΜΜΕΝΟΣ (πρώτα 6 και τελευταία 4 ψηφία),
- * όπως στις αποδείξεις. CVV και PIN δεν υπάρχουν στο chip και δεν διαβάζονται.
+ * Κάρτες πληρωμών EMV (Visa, Mastercard, Maestro, Amex κ.ά.) – δική μας υλοποίηση, εντολή-εντολή:
+ * SELECT PPSE → SELECT AID → GET PROCESSING OPTIONS → READ RECORD (AFL) → GET DATA → ιστορικό συναλλαγών.
+ * Κάθε εντολή καταγράφεται (όνομα, απάντηση, χρόνος – ΟΧΙ δεδομένα), ώστε αν μια κάρτα σταματήσει να απαντά
+ * να φαίνεται ακριβώς σε ποια εντολή. Αν χαθεί η επαφή αφού έχει διαβαστεί ο αριθμός, εμφανίζονται όσα διαβάστηκαν.
  */
 object EmvReader {
-    private class Provider(private val iso: IsoDep) : IProvider {
-        /** Όλες οι απαντήσεις της κάρτας (για την ενότητα «Όλα τα δεδομένα»). */
+    /** Καταγραφή εντολών της τελευταίας ανάγνωσης (για τα διαγνωστικά). */
+    @Volatile var lastLog: List<String> = emptyList()
+
+    private class Session(val iso: IsoDep) {
+        val log = ArrayList<String>()
         val responses = ArrayList<ByteArray>()
+        val tags = LinkedHashMap<Int, ByteArray>()
 
-        override fun transceive(pCommand: ByteArray): ByteArray = try {
-            iso.transceive(pCommand).also { if (it.size > 2) responses += it.copyOf(it.size - 2) }
-        } catch (e: IOException) {
-            throw CommunicationException(e.message)
-        }
-
-        override fun getAt(): ByteArray = iso.historicalBytes ?: iso.hiLayerResponse ?: ByteArray(0)
-    }
-
-    private fun config(full: Boolean) = EmvTemplate.Config()
-        .setContactLess(true)
-        .setReadAllAids(full)
-        .setReadTransactions(full)
-        .setRemoveDefaultParsers(false)
-        .setReadAt(!full)
-
-    /**
-     * Ανάγνωση σε δύο φάσεις, ώστε μια σύντομη επαφή να αρκεί:
-     *  1. Γρήγορη: μόνο η κύρια εφαρμογή (αριθμός, λήξη) – λίγες εντολές, λιγότερο από 1 δευτ.
-     *  2. Πλήρης: όλες οι εφαρμογές και το ιστορικό συναλλαγών. Αν χαθεί η επαφή εδώ, κρατάμε τα στοιχεία της φάσης 1.
-     * Αν χαθεί η επαφή ακόμα και στη φάση 1, εμφανίζονται όσα πρόλαβαν να διαβαστούν.
-     */
-    fun read(iso: IsoDep, onPhase: (String, Float) -> Unit = { _, _ -> }): ReadResult.PaymentCard {
-        iso.timeout = 10_000
-        val provider = Provider(iso)
-        val quick = try {
-            EmvTemplate.Builder().setProvider(provider).setConfig(config(false)).build().readEmvCard()
-        } catch (e: Exception) {
-            return partialFromTlv(provider.responses, iso) ?: throw e
-        }
-        if (quick == null || (quick.cardNumber == null && provider.responses.isEmpty())) {
-            return partialFromTlv(provider.responses, iso) ?: throw IOException("Η κάρτα δεν απάντησε")
-        }
-        onPhase("Ανάγνωση συναλλαγών και λοιπών εφαρμογών…", 0.6f)
-        var lostLate = false
-        val card = try {
-            EmvTemplate.Builder().setProvider(provider).setConfig(config(true)).build().readEmvCard()
-                ?.takeIf { it.cardNumber != null } ?: quick
-        } catch (e: Exception) {
-            lostLate = true
-            quick
-        }
-        // Φάση 3 (προαιρετική): πρόσθετα δημόσια στοιχεία. Αν χαθεί η επαφή, απλώς παραλείπονται.
-        var cplc: Section? = null
-        if (!lostLate) {
-            onPhase("Ανάγνωση πρόσθετων στοιχείων…", 0.85f)
-            runCatching { extras(iso, provider.responses) }
-            cplc = runCatching { CardExtras.cplc(iso) }.getOrNull()
-        }
-
-        val pan = card.cardNumber?.filter { it.isDigit() }.orEmpty()
-        val masked = when {
-            pan.length >= 12 -> pan.take(6).chunked(4).joinToString(" ") + "•• •••• " + pan.takeLast(4)
-            pan.isNotEmpty() -> "•••• " + pan.takeLast(4)
-            else -> "Δεν δόθηκε από την κάρτα"
-        }
-        val holder = listOfNotNull(card.holderFirstname, card.holderLastname)
-            .map { it.trim() }.filter { it.isNotEmpty() }.joinToString(" ").ifEmpty { null }
-        val fmt = SimpleDateFormat("dd/MM/yyyy", Locale.ROOT)
-        val apps = card.applications.orEmpty().map { a ->
-            val aid = a.aid?.joinToString("") { "%02X".format(it) }.orEmpty()
-            listOfNotNull(a.applicationLabel?.trim()?.ifEmpty { null }, aid.ifEmpty { null }).joinToString(" · ")
-        }.filter { it.isNotBlank() }
-        val tx = card.applications.orEmpty().flatMap { it.listTransactions.orEmpty() }.take(20).map { t ->
-            val date = t.date?.let { fmt.format(it) } ?: "—"
-            val amount = t.amount?.let { "%.2f".format(Locale.ROOT, it) } ?: "—"
-            val cur = t.currency?.toString()?.takeIf { it != "null" } ?: ""
-            "$date   $amount $cur".trim()
-        }
-        val pinTries = card.applications.orEmpty().map { it.leftPinTry }.firstOrNull { it > 0 }
-        val notes = mutableListOf<String>()
-        if (lostLate) notes += "Η επαφή με την κάρτα χάθηκε πριν διαβαστούν οι συναλλαγές και οι υπόλοιπες εφαρμογές. Τα βασικά στοιχεία είναι πλήρη. Για τα υπόλοιπα, ακουμπήστε ξανά και κρατήστε την κάρτα ακίνητη 2–3 δευτερόλεπτα."
-        if (holder == null) notes += "Οι περισσότερες contactless κάρτες δεν αποθηκεύουν το όνομα του κατόχου στο chip."
-        notes += "CVV και PIN δεν υπάρχουν στο chip· ο πλήρης αριθμός δεν εμφανίζεται για λόγους ασφαλείας."
-        card.state?.let { if (it.name == "LOCKED") notes += "Η κάρτα αναφέρει ότι είναι κλειδωμένη." }
-
-        return ReadResult.PaymentCard(
-            scheme = card.type?.getName() ?: "Κάρτα πληρωμών (EMV)",
-            maskedPan = masked,
-            expiry = card.expireDate?.let { SimpleDateFormat("MM/yyyy", Locale.ROOT).format(it) },
-            holder = holder,
-            applications = apps,
-            transactions = tx,
-            pinTriesLeft = pinTries,
-            notes = notes,
-            sections = sections(provider.responses, iso) + listOfNotNull(cplc),
-        )
-    }
-
-    /** Στοιχεία που η κάρτα δίνει με GET DATA (μετρητές, όρια) και εγγραφές εκτός του AFL. */
-    private val GET_DATA_TAGS = listOf(
-        0x9F17, 0x9F36, 0x9F13, 0x9F4F, 0x9F5D, 0x9F50, 0x9F51, 0x9F52, 0x9F53, 0x9F54, 0x9F56, 0x9F58, 0x9F59,
-        0x9F5C, 0x9F72, 0x9F75, 0x9F77, 0x9F78, 0x9F79, 0xDF60, 0xDF61, 0xDF62,
-    )
-
-    private fun extras(iso: IsoDep, out: MutableList<ByteArray>) {
-        for (t in GET_DATA_TAGS) {
-            val r = iso.transceive(byteArrayOf(0x80.toByte(), 0xCA.toByte(), (t shr 8).toByte(), t.toByte(), 0x00))
-            if (CardExtras.ok(r) && r.size > 2) out += r.copyOf(r.size - 2)
-        }
-        // Εγγραφές SFI 1–10: όσες υπάρχουν και δεν τις διάβασε ήδη η βιβλιοθήκη (π.χ. αρχεία εκδότη, πιστότητας)
-        val seen = out.map { Tlv.hex(it, "") }.toHashSet()
-        for (sfi in 1..10) {
-            for (rec in 1..10) {
-                val r = iso.transceive(byteArrayOf(0x00, 0xB2.toByte(), rec.toByte(), ((sfi shl 3) or 4).toByte(), 0x00))
-                if (!CardExtras.ok(r)) break
-                val b = r.copyOf(r.size - 2)
-                if (seen.add(Tlv.hex(b, ""))) out += b
+        fun tx(name: String, apdu: ByteArray): ByteArray {
+            val t0 = System.currentTimeMillis()
+            try {
+                val r = iso.transceive(apdu)
+                val sw = if (r.size >= 2) "%02X%02X".format(r[r.size - 2], r[r.size - 1]) else "??"
+                log += "$name → $sw (${r.size - 2} B, ${System.currentTimeMillis() - t0} ms)"
+                lastLog = log.toList()
+                if (r.size > 2) {
+                    val body = r.copyOf(r.size - 2)
+                    responses += body
+                    Tlv.flatten(Tlv.parse(body)).filter { !it.constructed }.forEach { n -> tags.putIfAbsent(n.tag, n.value) }
+                }
+                // 61xx: η κάρτα έχει κι άλλα δεδομένα → GET RESPONSE
+                if (r.size == 2 && r[0] == 0x61.toByte()) return tx("GET RESPONSE", byteArrayOf(0x00, 0xC0.toByte(), 0x00, 0x00, r[1]))
+                // 6Cxx: λάθος Le → επανάληψη με το σωστό
+                if (r.size == 2 && r[0] == 0x6C.toByte()) return tx("$name (Le)", apdu.copyOf(apdu.size - 1) + r[1])
+                return r
+            } catch (e: IOException) {
+                log += "$name → ΧΩΡΙΣ ΑΠΑΝΤΗΣΗ μετά από ${System.currentTimeMillis() - t0} ms (${e.javaClass.simpleName})"
+                lastLog = log.toList()
+                throw e
             }
         }
     }
 
-    /** Όταν χαθεί η επαφή νωρίς: βασικά στοιχεία απευθείας από τις απαντήσεις που πρόλαβαν να έρθουν. */
-    private fun partialFromTlv(responses: List<ByteArray>, iso: IsoDep): ReadResult.PaymentCard? {
-        val tags = LinkedHashMap<Int, ByteArray>()
-        responses.forEach { r -> Tlv.flatten(Tlv.parse(r)).filter { !it.constructed }.forEach { n -> tags.putIfAbsent(n.tag, n.value) } }
-        val panHex = tags[0x5A]?.let { Tlv.hex(it, "") }
-            ?: tags[0x57]?.let { Tlv.hex(it, "").substringBefore('D') }
-            ?: return null
-        val pan = panHex.trimEnd('F').filter { it.isDigit() }
-        if (pan.length < 12) return null
-        val expiry = tags[0x5F24]?.let { Tlv.hex(it, "") }?.takeIf { it.length == 6 }?.let { "${it.substring(2, 4)}/20${it.substring(0, 2)}" }
-            ?: tags[0x57]?.let { Tlv.hex(it, "").substringAfter('D', "") }?.takeIf { it.length >= 4 }?.let { "${it.substring(2, 4)}/20${it.substring(0, 2)}" }
-        val label = (tags[0x9F12] ?: tags[0x50])?.let { Tlv.printable(it) }
+    private fun ok(r: ByteArray) = r.size >= 2 && r[r.size - 2] == 0x90.toByte() && r[r.size - 1] == 0x00.toByte()
+    private fun body(r: ByteArray) = r.copyOf(r.size - 2)
+    private fun select(aid: ByteArray) = byteArrayOf(0x00, 0xA4.toByte(), 0x04, 0x00, aid.size.toByte()) + aid + byteArrayOf(0x00)
+
+    private val KNOWN_AIDS = listOf(
+        "A0000000031010" to "Visa", "A0000000032010" to "Visa Electron", "A0000000033010" to "Visa Interlink", "A0000000038010" to "Visa Plus",
+        "A0000000041010" to "Mastercard", "A0000000043060" to "Maestro", "A0000000042203" to "Mastercard (US Debit)",
+        "A00000002501" to "American Express", "A0000001523010" to "Discover/Diners", "A0000000651010" to "JCB",
+        "A000000333010101" to "UnionPay", "A000000333010102" to "UnionPay", "A0000000291010" to "Link (UK)",
+        "A0000006581010" to "MIR", "A0000002771010" to "Interac", "A0000005241010" to "RuPay", "D27600002547410100" to "girocard",
+    )
+
+    private data class App(val aid: ByteArray, val label: String?, val priority: Int)
+
+    fun read(iso: IsoDep, onPhase: (String, Float) -> Unit = { _, _ -> }): ReadResult.PaymentCard {
+        // Μικρότερο όριο αναμονής ανά εντολή: αν η κάρτα δεν απαντά σε 4 δευτ., δεν θα απαντήσει.
+        iso.timeout = 4_000
+        val s = Session(iso)
+        lastLog = emptyList()
+        val notes = mutableListOf<String>()
+        val apps = mutableListOf<String>()
+        var lostLate = false
+
+        // ---------------------------------------------------------------- 1. Εφαρμογές (PPSE)
+        val candidates = mutableListOf<App>()
+        val ppse = s.tx("SELECT PPSE", select("2PAY.SYS.DDF01".toByteArray(Charsets.US_ASCII)))
+        if (ok(ppse)) {
+            Tlv.flatten(Tlv.parse(body(ppse))).filter { it.tag == 0x61 }.forEach { e ->
+                val aid = e.children.firstOrNull { it.tag == 0x4F }?.value ?: return@forEach
+                val label = e.children.firstOrNull { it.tag == 0x50 }?.value?.let { Tlv.printable(it) }
+                val prio = e.children.firstOrNull { it.tag == 0x87 }?.value?.firstOrNull()?.toInt()?.and(0x0F) ?: 15
+                candidates += App(aid, label, prio)
+            }
+        }
+        if (candidates.isEmpty()) {
+            // Χωρίς PPSE: δοκιμή γνωστών AID
+            for ((aid, name) in KNOWN_AIDS) {
+                val r = s.tx("SELECT $name", select(Detector.hex(aid)))
+                if (ok(r)) { candidates += App(Detector.hex(aid), name, 1); break }
+            }
+        }
+        if (candidates.isEmpty()) throw IOException("Η κάρτα δεν δήλωσε καμία εφαρμογή πληρωμών")
+        candidates.sortBy { it.priority }
+
+        // ---------------------------------------------------------------- 2. Κύρια εφαρμογή: SELECT → GPO → εγγραφές
+        val main = candidates.first()
+        var pinTries: Int? = null
+        val transactions = mutableListOf<String>()
+        try {
+            onPhase("Επιλογή εφαρμογής ${main.label ?: ""}…", 0.35f)
+            readApplication(s, main, first = true, onPhase)
+            apps += listOfNotNull(main.label, Tlv.hex(main.aid, "")).joinToString(" · ")
+        } catch (e: IOException) {
+            if (!hasPan(s)) throw e
+            lostLate = true
+        }
+
+        // ---------------------------------------------------------------- 3. Πρόσθετα (μετρητές, συναλλαγές, άλλες εφαρμογές)
+        if (!lostLate) {
+            try {
+                onPhase("Μετρητές και ιστορικό συναλλαγών…", 0.7f)
+                pinTries = getData(s, 0x9F17)?.let { b -> b.firstOrNull()?.toInt()?.and(0xFF) }
+                for (t in listOf(0x9F36, 0x9F13, 0x9F4F, 0x9F5D, 0x9F50, 0x9F51, 0x9F52, 0x9F53, 0x9F54, 0x9F58, 0x9F59, 0x9F5C)) getData(s, t)
+                transactions += readLog(s)
+                // Άλλες εφαρμογές της κάρτας (μόνο επιλογή, για να φανούν)
+                for (a in candidates.drop(1).take(4)) {
+                    val r = s.tx("SELECT ${a.label ?: "AID"}", select(a.aid))
+                    if (ok(r)) apps += listOfNotNull(a.label, Tlv.hex(a.aid, "")).joinToString(" · ")
+                }
+            } catch (e: IOException) {
+                lostLate = true
+            }
+        }
+        val cplc = if (!lostLate) runCatching { CardExtras.cplc(iso) }.getOrNull() else null
+
+        // ---------------------------------------------------------------- αποτέλεσμα
+        val pan = panOf(s) ?: throw IOException("Η κάρτα δεν έδωσε αριθμό (PAN). " + (s.log.lastOrNull() ?: ""))
+        val expiry = s.tags[0x5F24]?.let { Tlv.hex(it, "") }?.takeIf { it.length == 6 }?.let { "${it.substring(2, 4)}/20${it.substring(0, 2)}" }
+            ?: s.tags[0x57]?.let { Tlv.hex(it, "").substringAfter('D', "") }?.takeIf { it.length >= 4 }?.let { "${it.substring(2, 4)}/20${it.substring(0, 2)}" }
+        val holder = (s.tags[0x5F20] ?: s.tags[0x9F0B])?.let { Tlv.printable(it) }?.replace('/', ' ')?.trim()?.ifEmpty { null }
+        val label = (s.tags[0x9F12] ?: s.tags[0x50])?.let { Tlv.printable(it) } ?: main.label
+        if (lostLate) notes += "Η επαφή χάθηκε πριν ολοκληρωθούν οι πρόσθετες πληροφορίες. Τα βασικά στοιχεία είναι πλήρη· για τα υπόλοιπα ακουμπήστε ξανά και κρατήστε την κάρτα ακίνητη 2–3 δευτερόλεπτα."
+        if (holder == null) notes += "Πολλές τράπεζες δεν γράφουν πλέον το όνομα του κατόχου στο chip (για ασφάλεια)."
+        notes += "CVV και PIN δεν υπάρχουν στο chip. Ο πλήρης αριθμός κάρτας δεν εμφανίζεται για λόγους ασφαλείας."
+        if (pinTries == 0) notes += "Το PIN είναι κλειδωμένο (0 προσπάθειες) – επικοινωνήστε με την τράπεζα."
         return ReadResult.PaymentCard(
             scheme = label ?: schemeFromPan(pan),
             maskedPan = pan.take(6).chunked(4).joinToString(" ") + "•• •••• " + pan.takeLast(4),
             expiry = expiry,
-            holder = tags[0x5F20]?.let { Tlv.printable(it) }?.replace('/', ' ')?.trim()?.ifEmpty { null },
-            applications = listOfNotNull(tags[0x4F]?.let { (label?.let { l -> "$l · " } ?: "") + Tlv.hex(it, "") }),
-            transactions = emptyList(),
-            pinTriesLeft = null,
-            notes = listOf(
-                "Η επαφή με την κάρτα χάθηκε νωρίς· εμφανίζονται όσα πρόλαβαν να διαβαστούν. Ακουμπήστε ξανά και κρατήστε την ακίνητη για πλήρη στοιχεία.",
-                "CVV και PIN δεν υπάρχουν στο chip· ο πλήρης αριθμός δεν εμφανίζεται για λόγους ασφαλείας.",
-            ),
-            sections = sections(responses, iso),
+            holder = holder,
+            applications = apps.ifEmpty { listOf(Tlv.hex(main.aid, "")) },
+            transactions = transactions,
+            pinTriesLeft = pinTries,
+            notes = notes,
+            sections = sections(s.responses, iso) + listOfNotNull(cplc) +
+                Section("Καταγραφή επικοινωνίας με την κάρτα", s.log.mapIndexed { i, l -> Field("Εντολή ${i + 1}", l, "APDU") },
+                    "Μόνο ονόματα εντολών, κωδικοί απάντησης και χρόνοι – όχι δεδομένα."),
         )
+    }
+
+    private fun hasPan(s: Session) = panOf(s) != null
+    private fun panOf(s: Session): String? {
+        val raw = s.tags[0x5A]?.let { Tlv.hex(it, "") } ?: s.tags[0x57]?.let { Tlv.hex(it, "").substringBefore('D') } ?: return null
+        return raw.trimEnd('F').filter { it.isDigit() }.takeIf { it.length >= 12 }
+    }
+
+    private fun readApplication(s: Session, app: App, first: Boolean, onPhase: (String, Float) -> Unit) {
+        val sel = s.tx("SELECT ${app.label ?: "AID"}", select(app.aid))
+        if (!ok(sel)) throw IOException("Η εφαρμογή ${app.label ?: ""} απέρριψε την επιλογή")
+        val fci = Tlv.flatten(Tlv.parse(body(sel)))
+        val pdol = fci.firstOrNull { it.tag == 0x9F38 }?.value
+
+        onPhase("Ανάγνωση στοιχείων κάρτας…", 0.5f)
+        val pdolData = if (pdol != null) buildDol(pdol) else ByteArray(0)
+        val gpoCmd = byteArrayOf(0x80.toByte(), 0xA8.toByte(), 0x00, 0x00, (pdolData.size + 2).toByte(), 0x83.toByte(), pdolData.size.toByte()) + pdolData + byteArrayOf(0x00)
+        val gpo = s.tx("GET PROCESSING OPTIONS", gpoCmd)
+        var afl: ByteArray? = null
+        if (ok(gpo)) {
+            val b = body(gpo)
+            val top = Tlv.parse(b).firstOrNull()
+            afl = when (top?.tag) {
+                0x80 -> if (top.value.size > 2) top.value.copyOfRange(2, top.value.size) else null // μορφή 1: AIP(2) + AFL
+                0x77 -> top.children.firstOrNull { it.tag == 0x94 }?.value
+                else -> null
+            }
+        }
+        if (afl != null && afl.size >= 4) {
+            for (i in 0 until afl.size / 4) {
+                val sfi = (afl[i * 4].toInt() and 0xFF) shr 3
+                val firstRec = afl[i * 4 + 1].toInt() and 0xFF
+                val lastRec = afl[i * 4 + 2].toInt() and 0xFF
+                for (rec in firstRec..lastRec) {
+                    s.tx("READ RECORD SFI $sfi/$rec", byteArrayOf(0x00, 0xB2.toByte(), rec.toByte(), ((sfi shl 3) or 4).toByte(), 0x00))
+                }
+            }
+        }
+        if (!hasPan(s)) {
+            // Χωρίς AFL (ή απέρριψε το GPO): δοκιμή συνηθισμένων εγγραφών
+            loop@ for (sfi in 1..4) for (rec in 1..4) {
+                val r = s.tx("READ RECORD SFI $sfi/$rec", byteArrayOf(0x00, 0xB2.toByte(), rec.toByte(), ((sfi shl 3) or 4).toByte(), 0x00))
+                if (hasPan(s)) break@loop
+                if (!ok(r) && rec == 1) break
+            }
+        }
+    }
+
+    /** Δεδομένα τερματικού για το PDOL/DOL (ουδέτερες, συνηθισμένες τιμές – ποσό 0). */
+    private fun buildDol(dol: ByteArray): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        var i = 0
+        val today = SimpleDateFormat("yyMMdd", Locale.ROOT).format(Date())
+        while (i < dol.size) {
+            var tag = dol[i++].toInt() and 0xFF
+            if ((tag and 0x1F) == 0x1F && i < dol.size) tag = (tag shl 8) or (dol[i++].toInt() and 0xFF)
+            if (i >= dol.size) break
+            val len = dol[i++].toInt() and 0xFF
+            val v: ByteArray = when (tag) {
+                0x9F66 -> byteArrayOf(0x36, 0x00, 0x40, 0x00)                     // TTQ: qVSDC, EMV, online PIN, υπογραφή, CDCVM
+                0x9F02, 0x9F03 -> ByteArray(6)                                     // ποσό 0
+                0x9F1A -> byteArrayOf(0x03, 0x00)                                  // χώρα τερματικού: Ελλάδα (300)
+                0x5F2A -> byteArrayOf(0x09, 0x78)                                  // νόμισμα: EUR (978)
+                0x9A -> Detector.hex(today)                                        // σημερινή ημερομηνία
+                0x9C -> byteArrayOf(0x00)                                          // αγορά
+                0x9F37 -> ByteArray(4).also { SecureRandom().nextBytes(it) }       // τυχαίος αριθμός
+                0x9F35 -> byteArrayOf(0x22)                                        // τερματικό εμπόρου
+                0x9F33 -> byteArrayOf(0xE0.toByte(), 0xF0.toByte(), 0xC8.toByte())
+                0x9F40 -> byteArrayOf(0x60, 0x00, 0xF0.toByte(), 0xA0.toByte(), 0x01)
+                0x9F4E -> ByteArray(len) { 0x20 }
+                else -> ByteArray(len)
+            }
+            out.write(fit(v, len))
+        }
+        return out.toByteArray()
+    }
+
+    private fun fit(v: ByteArray, len: Int): ByteArray = when {
+        v.size == len -> v
+        v.size > len -> v.copyOfRange(v.size - len, v.size)
+        else -> ByteArray(len - v.size) + v
+    }
+
+    private fun getData(s: Session, tag: Int): ByteArray? {
+        val r = s.tx("GET DATA %X".format(tag), byteArrayOf(0x80.toByte(), 0xCA.toByte(), (tag shr 8).toByte(), tag.toByte(), 0x00))
+        if (!ok(r)) return null
+        return Tlv.parse(body(r)).firstOrNull { it.tag == tag }?.value
+    }
+
+    /** Ιστορικό συναλλαγών (αν το επιτρέπει η κάρτα): 9F4D = (SFI, πλήθος), 9F4F = μορφή εγγραφής. */
+    private fun readLog(s: Session): List<String> {
+        val entry = s.tags[0x9F4D] ?: return emptyList()
+        if (entry.size < 2) return emptyList()
+        val sfi = entry[0].toInt() and 0xFF
+        val count = minOf(entry[1].toInt() and 0xFF, 30)
+        val format = s.tags[0x9F4F] ?: getData(s, 0x9F4F) ?: return emptyList()
+        // Ανάλυση της μορφής (DOL: ετικέτα + μήκος)
+        val fields = ArrayList<Pair<Int, Int>>()
+        var i = 0
+        while (i < format.size) {
+            var tag = format[i++].toInt() and 0xFF
+            if ((tag and 0x1F) == 0x1F && i < format.size) tag = (tag shl 8) or (format[i++].toInt() and 0xFF)
+            if (i >= format.size) break
+            fields += tag to (format[i++].toInt() and 0xFF)
+        }
+        val out = mutableListOf<String>()
+        for (rec in 1..count) {
+            val r = s.tx("READ LOG $rec", byteArrayOf(0x00, 0xB2.toByte(), rec.toByte(), ((sfi shl 3) or 4).toByte(), 0x00))
+            if (!ok(r)) break
+            val b = body(r)
+            var o = 0
+            val m = HashMap<Int, ByteArray>()
+            for ((t, l) in fields) { if (o + l > b.size) break; m[t] = b.copyOfRange(o, o + l); o += l }
+            val date = m[0x9A]?.let { Tlv.hex(it, "") }?.takeIf { it.length == 6 }?.let { "${it.substring(4)}/${it.substring(2, 4)}/20${it.substring(0, 2)}" } ?: "—"
+            val time = m[0x9F21]?.let { Tlv.hex(it, "") }?.takeIf { it.length == 6 }?.let { " ${it.substring(0, 2)}:${it.substring(2, 4)}" } ?: ""
+            val amount = m[0x9F02]?.let { Tlv.hex(it, "").toLongOrNull() }?.let { "%,.2f".format(it / 100.0) } ?: "?"
+            val cur = m[0x5F2A]?.let { Tlv.hex(it, "").trimStart('0') }?.let { currencyName(it)?.substringBefore(" –") ?: it } ?: ""
+            val merchant = m[0x9F4E]?.let { Tlv.printable(it) }?.let { " · $it" } ?: ""
+            val country = m[0x9F1A]?.let { Tlv.hex(it, "").trimStart('0') }?.let { c -> numericCountry(c)?.substringBefore(" (")?.let { " · $it" } } ?: ""
+            if (amount == "0.00" && date == "—") continue
+            out += "$date$time · $amount $cur$merchant$country".trim()
+        }
+        return out
     }
 
     private fun schemeFromPan(pan: String): String = when {

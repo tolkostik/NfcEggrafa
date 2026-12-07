@@ -155,6 +155,10 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
             append("ISO-DEP: max ${runCatching { it.maxTransceiveLength }.getOrDefault(-1)} bytes · extended ${runCatching { it.isExtendedLengthApduSupported }.getOrDefault(false)}")
             append(" · hist ${it.historicalBytes?.joinToString("") { b -> "%02X".format(b) } ?: "—"}\n")
         }
+        if (kind == "PAYMENT" && EmvReader.lastLog.isNotEmpty()) {
+            append("Εντολές προς την κάρτα:\n")
+            EmvReader.lastLog.takeLast(25).forEach { append("   $it\n") }
+        }
         var c: Throwable? = e
         var depth = 0
         while (c != null && depth < 4) {
