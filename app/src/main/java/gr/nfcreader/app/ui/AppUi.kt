@@ -1,0 +1,482 @@
+package gr.nfcreader.app.ui
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Contactless
+import androidx.compose.material.icons.filled.CreditCard
+import androidx.compose.material.icons.filled.DeleteForever
+import androidx.compose.material.icons.filled.DocumentScanner
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.HelpOutline
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Nfc
+import androidx.compose.material.icons.filled.RemoveCircleOutline
+import androidx.compose.material.icons.filled.WifiOff
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.dynamicLightColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import gr.nfcreader.app.MainActivity.NfcStatus
+import gr.nfcreader.app.nfc.AccessKey
+import gr.nfcreader.app.nfc.Check
+import gr.nfcreader.app.nfc.CheckResult
+import gr.nfcreader.app.nfc.DateUtil
+import gr.nfcreader.app.nfc.Field
+import gr.nfcreader.app.nfc.ReadResult
+import androidx.compose.foundation.isSystemInDarkTheme
+
+// ------------------------------------------------------------------------------------------- θέμα
+@Composable
+private fun AppTheme(content: @Composable () -> Unit) {
+    val dark = isSystemInDarkTheme()
+    val ctx = LocalContext.current
+    val scheme = when {
+        Build.VERSION.SDK_INT >= 31 -> if (dark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx)
+        dark -> darkColorScheme(primary = Color(0xFF9EC2FF), secondary = Color(0xFF8BD3C7))
+        else -> lightColorScheme(primary = Color(0xFF0D47A1), secondary = Color(0xFF00796B))
+    }
+    MaterialTheme(colorScheme = scheme, content = content)
+}
+
+@Composable
+fun AppUi(vm: ReaderViewModel, nfc: NfcStatus, onOpenNfcSettings: () -> Unit) {
+    val st by vm.state.collectAsStateWithLifecycle()
+    var scanning by rememberSaveable { mutableStateOf(false) }
+    AppTheme {
+        Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+            if (scanning) {
+                MrzScannerScreen(
+                    onResult = { m ->
+                        vm.setKey(AccessKey.Mrz(m.documentNumber, m.birthDate, m.expiryDate))
+                        scanning = false
+                    },
+                    onClose = { scanning = false },
+                )
+                return@Box
+            }
+            Column(
+                Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState()).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Header()
+                when (val s = st.screen) {
+                    Screen.Home -> {
+                        NfcStatusCard(nfc, onOpenNfcSettings)
+                        KeyCard(st.key, vm::setKey) { scanning = true }
+                        TapCard(st.key)
+                        PrivacyCard()
+                    }
+                    is Screen.Reading -> ReadingCard(s)
+                    is Screen.Error -> {
+                        MessageCard(Icons.Filled.ErrorOutline, s.message, MaterialTheme.colorScheme.errorContainer)
+                        if (s.needsKey) {
+                            KeyCard(st.key, vm::setKey) { scanning = true }
+                            TapCard(st.key)
+                        }
+                        OutlinedButton(onClick = vm::home, modifier = Modifier.fillMaxWidth()) { Text("Επιστροφή") }
+                    }
+                    is Screen.Result -> {
+                        when (val r = s.result) {
+                            is ReadResult.Mrtd -> MrtdResult(r)
+                            is ReadResult.PaymentCard -> PaymentResult(r)
+                            is ReadResult.Unsupported -> UnsupportedResult(r)
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = vm::home, modifier = Modifier.weight(1f)) { Text("Νέα ανάγνωση") }
+                            OutlinedButton(onClick = vm::wipe, modifier = Modifier.weight(1f)) {
+                                Icon(Icons.Filled.DeleteForever, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Σβήσιμο")
+                            }
+                        }
+                        Text(
+                            "Τα στοιχεία υπάρχουν μόνο στη μνήμη της εφαρμογής και χάνονται με το «Σβήσιμο» ή το κλείσιμό της.",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Header() {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Icon(Icons.Filled.Contactless, null, Modifier.size(32.dp), tint = MaterialTheme.colorScheme.primary)
+        Spacer(Modifier.width(10.dp))
+        Column {
+            Text("Έγγραφα NFC", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+            Text("Ταυτότητες · Διαβατήρια · Κάρτες με chip", style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+private fun MessageCard(icon: ImageVector, text: String, color: Color) {
+    Card(colors = CardDefaults.cardColors(containerColor = color), modifier = Modifier.fillMaxWidth()) {
+        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.Top) {
+            Icon(icon, null)
+            Spacer(Modifier.width(12.dp))
+            Text(text, style = MaterialTheme.typography.bodyMedium)
+        }
+    }
+}
+
+@Composable
+private fun NfcStatusCard(nfc: NfcStatus, onOpenSettings: () -> Unit) {
+    when (nfc) {
+        NfcStatus.MISSING -> MessageCard(Icons.Filled.ErrorOutline, "Αυτή η συσκευή δεν έχει NFC. Χρειάζεται κινητό με NFC για ανάγνωση chip.",
+            MaterialTheme.colorScheme.errorContainer)
+        NfcStatus.OFF -> Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
+            Column(Modifier.padding(16.dp)) {
+                Text("Το NFC είναι κλειστό.", fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(8.dp))
+                Button(onClick = onOpenSettings) { Text("Άνοιγμα ρυθμίσεων NFC") }
+            }
+        }
+        else -> Unit
+    }
+}
+
+// ------------------------------------------------------------------------------------------- κλειδί πρόσβασης
+@Composable
+private fun KeyCard(key: AccessKey?, onKey: (AccessKey?) -> Unit, onScan: () -> Unit) {
+    var tab by rememberSaveable { mutableIntStateOf(if (key is AccessKey.Mrz) 1 else 0) }
+    var can by rememberSaveable { mutableStateOf((key as? AccessKey.Can)?.can ?: "") }
+    var doc by rememberSaveable { mutableStateOf((key as? AccessKey.Mrz)?.documentNumber ?: "") }
+    var dob by rememberSaveable { mutableStateOf((key as? AccessKey.Mrz)?.birthDate?.let { DateUtil.yyMMddToDisplay(it, false) } ?: "") }
+    var exp by rememberSaveable { mutableStateOf((key as? AccessKey.Mrz)?.expiryDate?.let { DateUtil.yyMMddToDisplay(it, true) } ?: "") }
+
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.Lock, null, tint = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.width(8.dp))
+                Text("Κλειδί για ταυτότητα / διαβατήριο", style = MaterialTheme.typography.titleMedium)
+            }
+            Text(
+                "Το chip των εγγράφων ανοίγει μόνο με στοιχεία τυπωμένα πάνω τους (προστασία από κρυφή ανάγνωση). " +
+                    "Για κάρτες πληρωμών δεν χρειάζεται.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(8.dp))
+            TabRow(selectedTabIndex = tab) {
+                Tab(tab == 0, { tab = 0 }, text = { Text("CAN (ταυτότητα)") })
+                Tab(tab == 1, { tab = 1 }, text = { Text("MRZ (διαβατήριο)") })
+            }
+            Spacer(Modifier.height(8.dp))
+            if (tab == 0) {
+                OutlinedTextField(
+                    value = can, onValueChange = { v -> can = v.filter { it.isDigit() }.take(6) },
+                    label = { Text("Αριθμός CAN (6 ψηφία)") },
+                    supportingText = { Text("Τυπωμένος στην κάρτα, συνήθως στην μπροστινή όψη.") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    singleLine = true, modifier = Modifier.fillMaxWidth(),
+                )
+                Button(onClick = { onKey(AccessKey.Can(can)) }, enabled = can.length == 6) { Text("Χρήση CAN") }
+            } else {
+                OutlinedTextField(doc, { v -> doc = v.uppercase().filter { it.isLetterOrDigit() }.take(14) },
+                    label = { Text("Αριθμός εγγράφου") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(dob, { dob = it.take(10) }, label = { Text("Ημερομηνία γέννησης (ΗΗ/ΜΜ/ΕΕΕΕ)") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    isError = dob.length >= 8 && DateUtil.displayToYyMMdd(dob) == null, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(exp, { exp = it.take(10) }, label = { Text("Ημερομηνία λήξης (ΗΗ/ΜΜ/ΕΕΕΕ)") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    isError = exp.length >= 8 && DateUtil.displayToYyMMdd(exp) == null, singleLine = true, modifier = Modifier.fillMaxWidth())
+                val b = DateUtil.displayToYyMMdd(dob)
+                val e = DateUtil.displayToYyMMdd(exp)
+                Spacer(Modifier.height(6.dp))
+                Button(onClick = { onKey(AccessKey.Mrz(doc, b!!, e!!)) }, enabled = doc.length >= 5 && b != null && e != null) {
+                    Text("Χρήση στοιχείων MRZ")
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            OutlinedButton(onClick = onScan, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Filled.DocumentScanner, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp))
+                Text("Σάρωση ζώνης MRZ με την κάμερα")
+            }
+            if (key != null) {
+                HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Filled.CheckCircle, null, tint = MaterialTheme.colorScheme.secondary)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        when (key) {
+                            is AccessKey.Can -> "Έτοιμο: CAN ••••" + key.can.takeLast(2)
+                            is AccessKey.Mrz -> "Έτοιμο: MRZ για έγγραφο " + key.documentNumber
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = { onKey(null) }) { Text("Αφαίρεση") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TapCard(key: AccessKey?) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(20.dp).fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+            Icon(Icons.Filled.Nfc, null, Modifier.size(56.dp), tint = MaterialTheme.colorScheme.onPrimaryContainer)
+            Spacer(Modifier.height(8.dp))
+            Text("Ακουμπήστε το έγγραφο ή την κάρτα στο πίσω μέρος του κινητού",
+                style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onPrimaryContainer)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                (if (key == null) "Κάρτες πληρωμών διαβάζονται αμέσως. Για ταυτότητα/διαβατήριο συμπληρώστε πρώτα το κλειδί. " else "") +
+                    "Διαβατήριο: ακουμπήστε το εξώφυλλο με τη σελίδα δεδομένων. Κρατήστε το ακίνητο 5-15 δευτερόλεπτα, χωρίς θήκη.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onPrimaryContainer,
+            )
+        }
+    }
+}
+
+@Composable
+private fun PrivacyCard() {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.Top) {
+        Icon(Icons.Filled.WifiOff, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.width(8.dp))
+        Text(
+            "Τοπική επεξεργασία: η εφαρμογή δεν έχει καν άδεια πρόσβασης στο internet. Τίποτα δεν αποθηκεύεται ούτε αποστέλλεται.",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun ReadingCard(s: Screen.Reading) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(24.dp).fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+            CircularProgressIndicator()
+            Spacer(Modifier.height(16.dp))
+            Text(s.step, style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(12.dp))
+            LinearProgressIndicator(progress = { s.progress.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(12.dp))
+            Text("Μην απομακρύνετε το έγγραφο.", style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------- αποτελέσματα
+@Composable
+private fun SectionTitle(t: String) = Text(t, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
+    modifier = Modifier.padding(top = 4.dp))
+
+@Composable
+private fun FieldRow(f: Field) {
+    Column(Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(f.label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f))
+            Text(f.source, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+        }
+        SelectionContainer { Text(f.value, style = MaterialTheme.typography.bodyLarge) }
+    }
+}
+
+@Composable
+private fun CheckRow(title: String, c: CheckResult) {
+    val (icon, color, word) = when (c.status) {
+        Check.PASSED -> Triple(Icons.Filled.CheckCircle, Color(0xFF2E7D32), "Επιτυχία")
+        Check.FAILED -> Triple(Icons.Filled.ErrorOutline, MaterialTheme.colorScheme.error, "Αποτυχία")
+        Check.NOT_AVAILABLE -> Triple(Icons.Filled.RemoveCircleOutline, MaterialTheme.colorScheme.onSurfaceVariant, "Δεν υποστηρίζεται από το έγγραφο")
+        Check.NOT_CHECKED -> Triple(Icons.Filled.HelpOutline, Color(0xFFB26A00), "Δεν ελέγχθηκε")
+    }
+    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.Top) {
+        Icon(icon, null, tint = color)
+        Spacer(Modifier.width(10.dp))
+        Column {
+            Text("$title: $word", fontWeight = FontWeight.SemiBold, color = color)
+            if (c.detail.isNotBlank()) Text(c.detail, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@Composable
+private fun MrtdResult(r: ReadResult.Mrtd) {
+    val overall = when {
+        r.integrity.status == Check.FAILED || r.sodSignature.status == Check.FAILED || r.cscaChain.status == Check.FAILED ||
+            r.chipAuth.status == Check.FAILED || r.activeAuth.status == Check.FAILED ->
+            Triple("Προσοχή: απέτυχε τουλάχιστον ένας έλεγχος αυθεντικότητας", MaterialTheme.colorScheme.errorContainer, Icons.Filled.ErrorOutline)
+        r.integrity.status == Check.PASSED && r.sodSignature.status == Check.PASSED && r.cscaChain.status == Check.PASSED ->
+            Triple("Γνήσιο chip: τα δεδομένα είναι υπογεγραμμένα από την αρχή έκδοσης", Color(0xFFC8E6C9), Icons.Filled.CheckCircle)
+        else -> Triple("Τα δεδομένα διαβάστηκαν· κάποιοι έλεγχοι δεν ολοκληρώθηκαν (δείτε παρακάτω)", MaterialTheme.colorScheme.tertiaryContainer, Icons.Filled.HelpOutline)
+    }
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp)) {
+            Text(r.documentType, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            Text("Πρόσβαση: ${r.accessProtocol}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(12.dp))
+            Row(verticalAlignment = Alignment.Top) {
+                val photo = r.photo
+                if (photo != null) {
+                    Image(
+                        photo.asImageBitmap(), "Φωτογραφία κατόχου", contentScale = ContentScale.Fit,
+                        modifier = Modifier.width(120.dp).heightIn(max = 170.dp).clip(RoundedCornerShape(8.dp)),
+                    )
+                    Spacer(Modifier.width(12.dp))
+                }
+                Column(Modifier.weight(1f)) {
+                    val name = r.fields.firstOrNull { it.label == "Όνομα" }?.value.orEmpty()
+                    val surname = r.fields.firstOrNull { it.label == "Επώνυμο" }?.value.orEmpty()
+                    Text("$name $surname".trim(), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    r.fields.firstOrNull { it.label == "Αριθμός εγγράφου" }?.let { Text("Αρ. ${it.value}") }
+                    r.fields.firstOrNull { it.label == "Ημερομηνία λήξης" }?.let { Text("Λήξη ${it.value}") }
+                    r.photoNote?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+                }
+            }
+        }
+    }
+    MessageCard(overall.third, overall.first, overall.second)
+
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp)) {
+            SectionTitle("Στοιχεία από το chip")
+            r.fields.forEach { FieldRow(it) }
+            r.signatureImage?.let {
+                Spacer(Modifier.height(8.dp))
+                Text("Υπογραφή κατόχου (DG7)", style = MaterialTheme.typography.labelMedium)
+                Image(it.asImageBitmap(), "Υπογραφή", Modifier.fillMaxWidth().heightIn(max = 90.dp).background(Color.White))
+            }
+        }
+    }
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp)) {
+            SectionTitle("Αυθεντικότητα")
+            CheckRow("Ακεραιότητα δεδομένων", r.integrity)
+            CheckRow("Ψηφιακή υπογραφή (SOD)", r.sodSignature)
+            CheckRow("Αρχή πιστοποίησης χώρας (CSCA)", r.cscaChain)
+            CheckRow("Chip Authentication", r.chipAuth)
+            CheckRow("Active Authentication", r.activeAuth)
+        }
+    }
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp)) {
+            SectionTitle("Τεχνικά")
+            Text("Ομάδες δεδομένων: " + r.dataGroups.joinToString(", "), style = MaterialTheme.typography.bodySmall)
+            r.warnings.forEach { Text("• $it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        }
+    }
+}
+
+@Composable
+private fun PaymentResult(r: ReadResult.PaymentCard) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.CreditCard, null, Modifier.size(32.dp), tint = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.width(10.dp))
+                Text(r.scheme, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            }
+            Spacer(Modifier.height(8.dp))
+            FieldRow(Field("Αριθμός κάρτας (καλυμμένος)", r.maskedPan, "EMV"))
+            FieldRow(Field("Λήξη", r.expiry ?: "Δεν δόθηκε", "EMV"))
+            FieldRow(Field("Κάτοχος", r.holder ?: "Δεν είναι αποθηκευμένος στο chip", "EMV"))
+            if (r.applications.isNotEmpty()) FieldRow(Field("Εφαρμογές", r.applications.joinToString("\n"), "EMV"))
+            r.pinTriesLeft?.let { FieldRow(Field("Υπόλοιπες προσπάθειες PIN", it.toString(), "EMV")) }
+        }
+    }
+    if (r.transactions.isNotEmpty()) {
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp)) {
+                SectionTitle("Τελευταίες συναλλαγές (από το chip)")
+                r.transactions.forEach { Text(it, style = MaterialTheme.typography.bodyMedium) }
+            }
+        }
+    }
+    r.notes.forEach { MessageCard(Icons.Filled.HelpOutline, it, MaterialTheme.colorScheme.surfaceVariant) }
+}
+
+@Composable
+private fun UnsupportedResult(r: ReadResult.Unsupported) {
+    MessageCard(Icons.Filled.HelpOutline, r.reason, MaterialTheme.colorScheme.tertiaryContainer)
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp)) {
+            SectionTitle("Τεχνικά στοιχεία chip (όχι προσωπικά δεδομένα)")
+            FieldRow(Field("Τεχνολογίες", r.techs.joinToString(", "), "NFC"))
+            r.uid?.let { FieldRow(Field("UID (συχνά τυχαίο σε κάθε ανάγνωση)", it, "NFC")) }
+            r.technical.forEach { FieldRow(it) }
+        }
+    }
+}
+
+/** Έλεγχος άδειας κάμερας και άνοιγμα σαρωτή. */
+@Composable
+fun rememberCameraPermission(onGranted: () -> Unit): () -> Unit {
+    val ctx = LocalContext.current
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok -> if (ok) onGranted() }
+    return remember {
+        {
+            if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) onGranted()
+            else launcher.launch(Manifest.permission.CAMERA)
+        }
+    }
+}
+
+@Suppress("unused")
+private val maxWidth = Modifier.widthIn(max = 600.dp)
