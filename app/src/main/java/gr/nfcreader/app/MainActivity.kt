@@ -45,7 +45,7 @@ class MainActivity : ComponentActivity() {
         // Ο έλεγχος παρουσίας κάθε 5 δευτ. (αντί για 1): σε ορισμένα κινητά διέκοπτε την επικοινωνία με κάρτες.
         // Reader mode: η εφαρμογή «ακούει» έγγραφα/κάρτες όσο είναι ανοιχτή, χωρίς άλλες εφαρμογές να παρεμβαίνουν
         if (a != null && a.isEnabled) {
-            val extras = Bundle().apply { putInt(NfcAdapter.EXTRA_READER_PRESENCE_CHECK_DELAY, 5000) }
+            val extras = Bundle().apply { putInt(NfcAdapter.EXTRA_READER_PRESENCE_CHECK_DELAY, 10000) }
             a.enableReaderMode(
                 this,
                 { tag: Tag -> vm.onTag(tag) },

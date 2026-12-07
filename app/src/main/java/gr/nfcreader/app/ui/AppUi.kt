@@ -122,7 +122,9 @@ fun AppUi(vm: ReaderViewModel, nfc: NfcStatus, onOpenNfcSettings: () -> Unit) {
     val st by vm.state.collectAsStateWithLifecycle()
     var scanning by rememberSaveable { mutableStateOf(false) }
     AppTheme {
-        Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        // Surface: δίνει σωστό χρώμα κειμένου σε φωτεινό και σκοτεινό θέμα (πριν ο τίτλος έβγαινε μαύρος σε μαύρο)
+        androidx.compose.material3.Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+        Box(Modifier.fillMaxSize()) {
             if (scanning) {
                 MrzScannerScreen(
                     onResult = { m ->
@@ -152,6 +154,7 @@ fun AppUi(vm: ReaderViewModel, nfc: NfcStatus, onOpenNfcSettings: () -> Unit) {
                             KeyCard(st.key, vm::setKey) { scanning = true }
                             TapCard(st.key)
                         }
+                        if (s.diagnostics.isNotBlank()) DiagnosticsCard(s.diagnostics)
                         OutlinedButton(onClick = vm::home, modifier = Modifier.fillMaxWidth()) { Text("Επιστροφή") }
                     }
                     is Screen.Result -> {
@@ -174,6 +177,7 @@ fun AppUi(vm: ReaderViewModel, nfc: NfcStatus, onOpenNfcSettings: () -> Unit) {
                     }
                 }
             }
+        }
         }
     }
 }
@@ -600,5 +604,20 @@ private fun ExportRow(r: ReadResult) {
         }, modifier = Modifier.weight(1f)) {
             Icon(Icons.Filled.ContentCopy, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Αντιγραφή")
         }
+    }
+}
+
+@Composable
+private fun DiagnosticsCard(text: String) {
+    val clip = LocalClipboardManager.current
+    val ctx = LocalContext.current
+    Expandable("Διαγνωστικά (για αποστολή στον προγραμματιστή)") {
+        Text("Δεν περιέχουν προσωπικά δεδομένα – μόνο το μοντέλο κινητού, τον τύπο chip και το σημείο όπου κόπηκε η ανάγνωση.",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        SelectionContainer { Text(text, fontFamily = FontFamily.Monospace, fontSize = 11.sp, lineHeight = 14.sp) }
+        TextButton(onClick = {
+            clip.setText(AnnotatedString(text))
+            Toast.makeText(ctx, "Αντιγράφηκαν τα διαγνωστικά", Toast.LENGTH_SHORT).show()
+        }) { Icon(Icons.Filled.ContentCopy, null, Modifier.size(16.dp)); Spacer(Modifier.width(6.dp)); Text("Αντιγραφή διαγνωστικών") }
     }
 }
