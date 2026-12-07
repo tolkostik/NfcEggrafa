@@ -84,6 +84,25 @@ import gr.nfcreader.app.nfc.DateUtil
 import gr.nfcreader.app.nfc.Field
 import gr.nfcreader.app.nfc.ReadResult
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.sp
+import android.widget.Toast
+import gr.nfcreader.app.nfc.NamedImage
+import gr.nfcreader.app.nfc.RawFile
+import gr.nfcreader.app.nfc.Section
+import gr.nfcreader.app.nfc.Tlv
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 // ------------------------------------------------------------------------------------------- θέμα
 @Composable
@@ -141,6 +160,7 @@ fun AppUi(vm: ReaderViewModel, nfc: NfcStatus, onOpenNfcSettings: () -> Unit) {
                             is ReadResult.PaymentCard -> PaymentResult(r)
                             is ReadResult.Unsupported -> UnsupportedResult(r)
                         }
+                        ExportRow(s.result)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(onClick = vm::home, modifier = Modifier.weight(1f)) { Text("Νέα ανάγνωση") }
                             OutlinedButton(onClick = vm::wipe, modifier = Modifier.weight(1f)) {
@@ -148,7 +168,7 @@ fun AppUi(vm: ReaderViewModel, nfc: NfcStatus, onOpenNfcSettings: () -> Unit) {
                             }
                         }
                         Text(
-                            "Τα στοιχεία υπάρχουν μόνο στη μνήμη της εφαρμογής και χάνονται με το «Σβήσιμο» ή το κλείσιμό της.",
+                            "Τα στοιχεία υπάρχουν μόνο στη μνήμη της εφαρμογής και χάνονται με το «Σβήσιμο» ή το κλείσιμό της. Αν αποθηκεύσετε PDF ή αντιγράψετε κείμενο, φυλάξτε το με προσοχή: περιέχει προσωπικά δεδομένα.",
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
@@ -301,7 +321,7 @@ private fun PrivacyCard() {
         Icon(Icons.Filled.WifiOff, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.width(8.dp))
         Text(
-            "Τοπική επεξεργασία: η εφαρμογή δεν έχει καν άδεια πρόσβασης στο internet. Τίποτα δεν αποθηκεύεται ούτε αποστέλλεται.",
+            "Τοπική επεξεργασία: η εφαρμογή δεν έχει καν άδεια πρόσβασης στο internet. Τίποτα δεν αποστέλλεται και τίποτα δεν αποθηκεύεται, εκτός αν πατήσετε εσείς «Αποθήκευση PDF».",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
@@ -415,13 +435,24 @@ private fun MrtdResult(r: ReadResult.Mrtd) {
             CheckRow("Active Authentication", r.activeAuth)
         }
     }
-    Card(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp)) {
-            SectionTitle("Τεχνικά")
-            Text("Ομάδες δεδομένων: " + r.dataGroups.joinToString(", "), style = MaterialTheme.typography.bodySmall)
-            r.warnings.forEach { Text("• $it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+    if (r.images.isNotEmpty()) ImagesCard(r.images)
+    if (r.mrzText.isNotBlank()) {
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp)) {
+                SectionTitle("Ζώνη MRZ (όπως είναι γραμμένη στο chip)")
+                SelectionContainer {
+                    Text(r.mrzText, fontFamily = FontFamily.Monospace, fontSize = 12.sp,
+                        modifier = Modifier.horizontalScroll(rememberScrollState()))
+                }
+            }
         }
     }
+    r.sections.forEach { SectionCard(it) }
+    Expandable("Ομάδες δεδομένων του chip (${r.dataGroups.size})", initiallyOpen = true) {
+        r.dataGroups.forEach { Text("• $it", style = MaterialTheme.typography.bodySmall) }
+        r.warnings.forEach { Text("• $it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+    }
+    RawFilesCard(r.rawFiles)
 }
 
 @Composable
@@ -449,12 +480,15 @@ private fun PaymentResult(r: ReadResult.PaymentCard) {
             }
         }
     }
+    r.sections.forEach { SectionCard(it) }
     r.notes.forEach { MessageCard(Icons.Filled.HelpOutline, it, MaterialTheme.colorScheme.surfaceVariant) }
 }
 
 @Composable
 private fun UnsupportedResult(r: ReadResult.Unsupported) {
+    Text(r.title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
     MessageCard(Icons.Filled.HelpOutline, r.reason, MaterialTheme.colorScheme.tertiaryContainer)
+    r.sections.forEach { SectionCard(it, initiallyOpen = true) }
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp)) {
             SectionTitle("Τεχνικά στοιχεία chip (όχι προσωπικά δεδομένα)")
@@ -463,20 +497,108 @@ private fun UnsupportedResult(r: ReadResult.Unsupported) {
             r.technical.forEach { FieldRow(it) }
         }
     }
+    RawFilesCard(r.rawFiles)
 }
 
-/** Έλεγχος άδειας κάμερας και άνοιγμα σαρωτή. */
+// ------------------------------------------------------------------------------------------- επιπλέον ενότητες
 @Composable
-fun rememberCameraPermission(onGranted: () -> Unit): () -> Unit {
-    val ctx = LocalContext.current
-    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok -> if (ok) onGranted() }
-    return remember {
-        {
-            if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) onGranted()
-            else launcher.launch(Manifest.permission.CAMERA)
+private fun Expandable(title: String, initiallyOpen: Boolean = false, content: @Composable () -> Unit) {
+    var open by rememberSaveable(title) { mutableStateOf(initiallyOpen) }
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+            Row(Modifier.fillMaxWidth().clickable { open = !open }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                Icon(if (open) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore, if (open) "Σύμπτυξη" else "Ανάπτυξη")
+            }
+            if (open) {
+                content()
+                Spacer(Modifier.height(8.dp))
+            }
         }
     }
 }
 
-@Suppress("unused")
-private val maxWidth = Modifier.widthIn(max = 600.dp)
+@Composable
+private fun SectionCard(sec: Section, initiallyOpen: Boolean = false) {
+    Expandable("${sec.title} (${sec.fields.size})", initiallyOpen) {
+        if (sec.note.isNotBlank()) Text(sec.note, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        sec.fields.forEach { FieldRow(it) }
+        if (sec.fields.isEmpty()) Text("Κανένα στοιχείο.", style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@Composable
+private fun ImagesCard(images: List<NamedImage>) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp)) {
+            SectionTitle("Πρόσθετες εικόνες από το chip")
+            images.forEach {
+                Spacer(Modifier.height(8.dp))
+                Text(it.title, style = MaterialTheme.typography.labelMedium)
+                Image(it.bitmap.asImageBitmap(), it.title, contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp).clip(RoundedCornerShape(8.dp)))
+            }
+        }
+    }
+}
+
+@Composable
+private fun RawFilesCard(files: List<RawFile>) {
+    if (files.isEmpty()) return
+    Expandable("Ακατέργαστα δεδομένα chip (${files.size} αρχεία)") {
+        Text("Τα bytes ακριβώς όπως τα έδωσε το chip (hex). Χρήσιμα για τεχνικό έλεγχο.",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        files.forEach { f -> RawFileItem(f) }
+    }
+}
+
+@Composable
+private fun RawFileItem(f: RawFile) {
+    var open by remember { mutableStateOf(false) }
+    val clip = LocalClipboardManager.current
+    Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+        Row(Modifier.fillMaxWidth().clickable { open = !open }.padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(f.name, fontWeight = FontWeight.SemiBold)
+                Text("${f.description} · ${f.bytes.size} bytes", style = MaterialTheme.typography.bodySmall)
+            }
+            Icon(if (open) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore, null)
+        }
+        if (open) {
+            Text(Tlv.dump(f.bytes, 4096), fontFamily = FontFamily.Monospace, fontSize = 9.sp, lineHeight = 11.sp,
+                modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(6.dp))
+                    .horizontalScroll(rememberScrollState()).padding(8.dp))
+            TextButton(onClick = { clip.setText(AnnotatedString(Tlv.hex(f.bytes, ""))) }) {
+                Icon(Icons.Filled.ContentCopy, null, Modifier.size(16.dp)); Spacer(Modifier.width(6.dp)); Text("Αντιγραφή hex")
+            }
+        }
+        HorizontalDivider()
+    }
+}
+
+@Composable
+private fun ExportRow(r: ReadResult) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val clip = LocalClipboardManager.current
+    val pdf = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/pdf")) { uri ->
+        if (uri != null) scope.launch {
+            val ok = withContext(Dispatchers.IO) { runCatching { Export.writePdf(ctx, uri, r) } }
+            Toast.makeText(ctx, if (ok.isSuccess) "Το PDF αποθηκεύτηκε." else "Σφάλμα PDF: ${ok.exceptionOrNull()?.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(onClick = {
+            val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmm", java.util.Locale.ROOT).format(java.util.Date())
+            pdf.launch("NFC_$stamp.pdf")
+        }, modifier = Modifier.weight(1f)) {
+            Icon(Icons.Filled.PictureAsPdf, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Αποθήκευση PDF")
+        }
+        OutlinedButton(onClick = {
+            clip.setText(AnnotatedString(Export.toText(r)))
+            Toast.makeText(ctx, "Αντιγράφηκε ως κείμενο.", Toast.LENGTH_SHORT).show()
+        }, modifier = Modifier.weight(1f)) {
+            Icon(Icons.Filled.ContentCopy, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Αντιγραφή")
+        }
+    }
+}

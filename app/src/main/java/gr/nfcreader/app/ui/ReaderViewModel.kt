@@ -4,15 +4,14 @@ import android.app.Application
 import android.nfc.Tag
 import android.nfc.TagLostException
 import android.nfc.tech.IsoDep
-import android.nfc.tech.NfcA
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import gr.nfcreader.app.nfc.AccessKey
 import gr.nfcreader.app.nfc.DocKind
 import gr.nfcreader.app.nfc.Detector
 import gr.nfcreader.app.nfc.EmvReader
-import gr.nfcreader.app.nfc.Field
 import gr.nfcreader.app.nfc.MrtdReader
+import gr.nfcreader.app.nfc.OtherTagReader
 import gr.nfcreader.app.nfc.ReadResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -55,7 +54,8 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val iso = IsoDep.get(tag)
                 if (iso == null) {
-                    show(Screen.Result(unsupported(tag, null, "Το chip δεν χρησιμοποιεί το πρότυπο ISO 14443-4 (IsoDep) των εγγράφων και καρτών πληρωμών.")))
+                    progress("Ανάγνωση chip…", 0.3f)
+                    show(Screen.Result(OtherTagReader.read(tag, null)))
                     return@launch
                 }
                 iso.timeout = 5_000
@@ -75,8 +75,10 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
                         progress("Ανάγνωση κάρτας πληρωμών…", 0.3f)
                         show(Screen.Result(EmvReader.read(iso)))
                     }
-                    DocKind.UNKNOWN -> show(Screen.Result(unsupported(tag, iso,
-                        "Το chip δεν απάντησε ως ηλεκτρονικό έγγραφο ICAO ούτε ως κάρτα πληρωμών. Μπορεί να χρησιμοποιεί ειδικό ή μη δημοσιευμένο πρωτόκολλο. Δεν εμφανίζονται προσωπικά δεδομένα που δεν επιβεβαιώθηκαν.")))
+                    DocKind.UNKNOWN -> {
+                        progress("Ανάγνωση chip…", 0.3f)
+                        show(Screen.Result(OtherTagReader.read(tag, iso)))
+                    }
                 }
                 runCatching { iso.close() }
             } catch (e: MrtdReader.AccessDenied) {
@@ -95,15 +97,4 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun progress(step: String, p: Float) = _state.update { it.copy(screen = Screen.Reading(step, p)) }
     private fun show(s: Screen) = _state.update { it.copy(screen = s) }
-
-    private fun unsupported(tag: Tag, iso: IsoDep?, reason: String): ReadResult.Unsupported {
-        val tech = mutableListOf<Field>()
-        NfcA.get(tag)?.let {
-            tech += Field("ATQA", Detector.toHex(it.atqa), "NFC-A")
-            tech += Field("SAK", "%02X".format(it.sak.toInt() and 0xFF), "NFC-A")
-        }
-        iso?.historicalBytes?.let { tech += Field("Historical bytes", Detector.toHex(it), "ISO-DEP") }
-        iso?.hiLayerResponse?.let { tech += Field("Hi-layer response", Detector.toHex(it), "ISO-DEP") }
-        return ReadResult.Unsupported(Detector.techs(tag), Detector.toHex(tag.id), tech, reason)
-    }
 }

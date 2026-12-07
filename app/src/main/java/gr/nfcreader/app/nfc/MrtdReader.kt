@@ -18,6 +18,9 @@ import org.jmrtd.lds.ChipAuthenticationPublicKeyInfo
 import org.jmrtd.lds.PACEInfo
 import org.jmrtd.lds.SODFile
 import org.jmrtd.lds.SecurityInfo
+import org.jmrtd.lds.TerminalAuthenticationInfo
+import org.jmrtd.lds.icao.COMFile
+import org.jmrtd.lds.icao.DG5File
 import org.jmrtd.lds.icao.DG11File
 import org.jmrtd.lds.icao.DG12File
 import org.jmrtd.lds.icao.DG14File
@@ -68,8 +71,11 @@ class MrtdReader(
             is AccessKey.Mrz -> BACKey(key.documentNumber, key.birthDate, key.expiryDate)
         }
         var paceError: Exception? = null
+        val cardAccessBytes = runCatching { service.getInputStream(PassportService.EF_CARD_ACCESS).use { it.readBytes() } }.getOrNull()
+        var cardAccessInfos: Collection<SecurityInfo> = emptyList()
         try {
-            val cardAccess = CardAccessFile(service.getInputStream(PassportService.EF_CARD_ACCESS))
+            val cardAccess = CardAccessFile(ByteArrayInputStream(cardAccessBytes ?: throw IllegalStateException()))
+            cardAccessInfos = cardAccess.securityInfos
             val paceInfos = cardAccess.securityInfos.filterIsInstance<PACEInfo>()
             for (info in paceInfos) {
                 try {
@@ -84,6 +90,8 @@ class MrtdReader(
         } catch (e: Exception) {
             // Χωρίς EF.CardAccess: το έγγραφο δεν υποστηρίζει PACE → BAC
         }
+        // EF.CardSecurity (μόνο μετά από PACE, στο κύριο αρχείο): υπογεγραμμένες πληροφορίες ασφαλείας του chip
+        val cardSecurityBytes = if (paceOk) runCatching { service.getInputStream(0x011D.toShort()).use { it.readBytes() } }.getOrNull() else null
         service.sendSelectApplet(paceOk)
         if (!paceOk) {
             if (key !is AccessKey.Mrz) {
@@ -107,19 +115,19 @@ class MrtdReader(
         val hashes = sod.dataGroupHashes
         val present = hashes.keys.sorted()
 
-        val raw = HashMap<Int, ByteArray>()
-        fun dg(n: Int, fid: Short, label: String, p: Float): ByteArray? {
-            if (n !in present) return null
-            progress(label, p)
-            return readFile(service, fid)?.also { raw[n] = it }
+        val raw = java.util.TreeMap<Int, ByteArray>()
+        val comBytes = runCatching { service.getInputStream(PassportService.EF_COM).use { it.readBytes() } }.getOrNull()
+        // Όλες οι ομάδες δεδομένων που δηλώνει το SOD, εκτός από DG3/DG4 (κλειδωμένα με EAC).
+        // Τα μικρά πρώτα, η φωτογραφία (μεγάλη) προς το τέλος.
+        val order = present.filter { it != 3 && it != 4 }.sortedBy { if (it == 2) 100 else if (it == 5 || it == 7) 50 + it else it }
+        order.forEachIndexed { idx, n ->
+            val p = 0.18f + 0.65f * idx / maxOf(order.size, 1)
+            progress(dgTitle(n) + if (n == 2) " – κρατήστε ακίνητο…" else "…", p)
+            readFile(service, (0x0100 + n).toShort())?.let { raw[n] = it }
         }
-        val dg1 = dg(1, PassportService.EF_DG1, "Ανάγνωση στοιχείων (DG1)…", 0.2f) ?: throw IllegalStateException("Δεν διαβάστηκε το DG1")
-        val dg11 = dg(11, PassportService.EF_DG11, "Πρόσθετα στοιχεία (DG11)…", 0.3f)
-        val dg12 = dg(12, PassportService.EF_DG12, "Στοιχεία έκδοσης (DG12)…", 0.35f)
-        val dg14 = dg(14, PassportService.EF_DG14, "Πληροφορίες ασφαλείας (DG14)…", 0.4f)
-        val dg15 = dg(15, PassportService.EF_DG15, "Κλειδί Active Authentication (DG15)…", 0.42f)
-        val dg2 = dg(2, PassportService.EF_DG2, "Φωτογραφία (DG2) – κρατήστε ακίνητο…", 0.5f)
-        val dg7 = dg(7, PassportService.EF_DG7, "Υπογραφή (DG7)…", 0.8f)
+        val dg1 = raw[1] ?: throw IllegalStateException("Δεν διαβάστηκε το DG1")
+        val dg2 = raw[2]; val dg5 = raw[5]; val dg7 = raw[7]; val dg11 = raw[11]; val dg12 = raw[12]
+        val dg14 = raw[14]; val dg15 = raw[15]
 
         val mrz = DG1File(ByteArrayInputStream(dg1)).mrzInfo
         val fields = mutableListOf<Field>()
@@ -129,22 +137,54 @@ class MrtdReader(
 
         var photo: Bitmap? = null
         var photoNote: String? = null
+        val images = mutableListOf<NamedImage>()
+        val sections = mutableListOf<Section>()
         dg2?.let {
             runCatching {
                 val infos = DG2File(ByteArrayInputStream(it)).faceInfos.flatMap { f -> f.faceImageInfos }
-                val img = infos.firstOrNull()
-                if (img != null) {
+                val faceFields = mutableListOf<Field>()
+                infos.forEachIndexed { i, img ->
                     val bytes = readAll(img.imageInputStream, img.imageLength)
-                    photo = decodeImage(img.mimeType, bytes)
-                    if (photo == null) photoNote = "Η φωτογραφία είναι σε μορφή ${img.mimeType} που δεν μπορεί να εμφανιστεί."
+                    val bmp = decodeImage(img.mimeType, bytes)
+                    if (i == 0) {
+                        photo = bmp
+                        if (bmp == null) photoNote = "Η φωτογραφία είναι σε μορφή ${img.mimeType} που δεν μπορεί να εμφανιστεί."
+                    } else if (bmp != null) images += NamedImage("Φωτογραφία ${i + 1} (DG2)", bmp)
+                    val pre = if (infos.size > 1) "Φωτ. ${i + 1}: " else ""
+                    faceFields += Field(pre + "Διαστάσεις", "${img.width} × ${img.height} px", "DG2")
+                    faceFields += Field(pre + "Μορφή / μέγεθος", "${img.mimeType} · ${bytes.size / 1024} KB", "DG2")
+                    runCatching { faceFields += Field(pre + "Φύλο (βιομετρικό πρότυπο)", img.gender.toString(), "DG2") }
+                    runCatching { faceFields += Field(pre + "Χρώμα ματιών", img.eyeColor.toString(), "DG2") }
+                    runCatching { faceFields += Field(pre + "Χρώμα μαλλιών (κωδικός)", img.hairColor.toString(), "DG2") }
+                    runCatching { faceFields += Field(pre + "Έκφραση (κωδικός)", img.expression.toString(), "DG2") }
+                    runCatching { faceFields += Field(pre + "Γωνίες πόζας (yaw/pitch/roll)", img.poseAngle.joinToString(" / "), "DG2") }
+                    runCatching { faceFields += Field(pre + "Χαρακτηριστικά σημεία προσώπου", img.featurePoints.size.toString(), "DG2") }
+                    runCatching { faceFields += Field(pre + "Ποιότητα (κωδικός)", img.quality.toString(), "DG2") }
+                    runCatching { faceFields += Field(pre + "Τύπος εικόνας / πηγή (κωδικοί)", "${img.faceImageType} / ${img.sourceType}", "DG2") }
                 }
+                if (faceFields.isNotEmpty()) sections += Section("Φωτογραφία προσώπου – τεχνικά", faceFields)
             }.onFailure { photoNote = "Η φωτογραφία δεν αναλύθηκε." }
+        }
+        dg5?.let {
+            runCatching {
+                DG5File(ByteArrayInputStream(it)).images.forEachIndexed { i, img ->
+                    decodeImage(img.mimeType, readAll(img.imageInputStream, img.imageLength))
+                        ?.let { b -> images += NamedImage("Τυπωμένο πορτρέτο ${i + 1} (DG5)", b) }
+                }
+            }
         }
         var signature: Bitmap? = null
         dg7?.let {
             runCatching {
                 val img = DG7File(ByteArrayInputStream(it)).images.firstOrNull()
                 if (img != null) signature = decodeImage(img.mimeType, readAll(img.imageInputStream, img.imageLength))
+            }
+        }
+        dg12?.let {
+            runCatching {
+                val d = DG12File(ByteArrayInputStream(it))
+                d.imageOfFront?.let { b -> decodeImage(null, b)?.let { bmp -> images += NamedImage("Μπροστινή όψη εγγράφου (DG12)", bmp) } }
+                d.imageOfRear?.let { b -> decodeImage(null, b)?.let { bmp -> images += NamedImage("Πίσω όψη εγγράφου (DG12)", bmp) } }
             }
         }
         if (3 in present || 4 in present) {
@@ -158,13 +198,24 @@ class MrtdReader(
         val activeAuth = activeAuthentication(service, dg15, dg14)
         progress("Έλεγχος ψηφιακής υπογραφής…", 0.95f)
         val integrity = checkHashes(sod, raw)
-        val (sodSig, chain) = Authenticity.verifySod(context, sod, sodBytes)
+        val sodCheck = Authenticity.verifySod(context, sod, sodBytes)
+        val sodSig = sodCheck.signature
+        val chain = sodCheck.chain
 
         val docType = when {
             mrz.documentCode.startsWith("P") -> "Διαβατήριο"
             mrz.documentCode.startsWith("I") || mrz.documentCode.startsWith("A") || mrz.documentCode.startsWith("C") ->
                 if (mrz.documentCode.startsWith("I")) "Δελτίο ταυτότητας" else "Έγγραφο ταυτοποίησης / άδεια"
             else -> "Έγγραφο ICAO (${mrz.documentCode.trim()})"
+        }
+        addDerived(mrz, fields)
+        sections += extraSections(raw, comBytes, cardAccessInfos, cardSecurityBytes, sod, sodCheck.csca, isoDep, protocol)
+        val rawFiles = buildList {
+            cardAccessBytes?.let { add(RawFile("EF.CardAccess", "Παράμετροι PACE (δημόσιο αρχείο)", it)) }
+            cardSecurityBytes?.let { add(RawFile("EF.CardSecurity", "Υπογεγραμμένες πληροφορίες ασφαλείας chip", it)) }
+            comBytes?.let { add(RawFile("EF.COM", "Κατάλογος ομάδων δεδομένων", it)) }
+            add(RawFile("EF.SOD", "Ψηφιακά υπογεγραμμένα αποτυπώματα (Document Security Object)", sodBytes))
+            raw.forEach { (n, b) -> add(RawFile("DG$n", dgTitle(n), b)) }
         }
         progress("Ολοκληρώθηκε", 1f)
         return ReadResult.Mrtd(
@@ -174,13 +225,17 @@ class MrtdReader(
             photoNote = photoNote,
             signatureImage = signature,
             accessProtocol = protocol,
-            dataGroups = present.map { "DG$it" + if (it in raw) " ✓" else if (it == 3 || it == 4) " (προστατευμένο)" else "" },
+            dataGroups = present.map { "DG$it " + dgTitle(it) + if (it in raw) " ✓" else if (it == 3 || it == 4) " (κλειδωμένο – EAC)" else " (δεν διαβάστηκε)" },
             integrity = integrity,
             sodSignature = sodSig,
             cscaChain = chain,
             chipAuth = chipAuth,
             activeAuth = activeAuth,
             warnings = warnings,
+            mrzText = runCatching { mrz.toString().trim() }.getOrDefault(""),
+            images = images,
+            sections = sections,
+            rawFiles = rawFiles,
         )
     }
 
@@ -199,6 +254,9 @@ class MrtdReader(
         f += Field("Κωδικός εγγράφου", m.documentCode.replace("<", ""), "DG1")
         runCatching { m.personalNumber }.getOrNull()?.replace("<", "")?.takeIf { it.isNotBlank() }?.let {
             f += Field("Προσωπικός αριθμός / προαιρετικά δεδομένα", it, "DG1")
+        }
+        runCatching { m.optionalData2 }.getOrNull()?.replace("<", "")?.takeIf { it.isNotBlank() }?.let {
+            f += Field("Προαιρετικά δεδομένα (γραμμή 2)", it, "DG1")
         }
     }
 
@@ -225,6 +283,141 @@ class MrtdReader(
         d.taxOrExitRequirements?.takeIf { it.isNotBlank() }?.let { f += Field("Φορολογικές απαιτήσεις / έξοδος", it, "DG12") }
         d.dateAndTimeOfPersonalization?.takeIf { it.isNotBlank() }?.let { f += Field("Ημ/νία προσωποποίησης", it, "DG12") }
         d.personalizationSystemSerialNumber?.takeIf { it.isNotBlank() }?.let { f += Field("Σειριακός αριθμός συστήματος", it, "DG12") }
+    }
+
+    /** Υπολογισμένα (όχι από το chip): ηλικία και ισχύς εγγράφου. */
+    private fun addDerived(m: MRZInfo, f: MutableList<Field>) {
+        val df = java.text.SimpleDateFormat("dd/MM/yyyy", java.util.Locale.ROOT).apply { isLenient = false }
+        val now = java.util.Calendar.getInstance()
+        DateUtil.yyMMddToDisplay(m.dateOfBirth, false)?.let { s ->
+            runCatching {
+                val b = java.util.Calendar.getInstance().apply { time = df.parse(s)!! }
+                var age = now.get(java.util.Calendar.YEAR) - b.get(java.util.Calendar.YEAR)
+                if (now.get(java.util.Calendar.DAY_OF_YEAR) < b.get(java.util.Calendar.DAY_OF_YEAR)) age--
+                f += Field("Ηλικία", "$age ετών", "υπολογισμός")
+            }
+        }
+        DateUtil.yyMMddToDisplay(m.dateOfExpiry, true)?.let { s ->
+            runCatching {
+                val days = ((df.parse(s)!!.time - now.timeInMillis) / 86_400_000L)
+                f += Field("Ισχύς", if (days >= 0) "Σε ισχύ – λήγει σε $days ημέρες" else "ΕΧΕΙ ΛΗΞΕΙ πριν από ${-days} ημέρες", "υπολογισμός")
+            }
+        }
+    }
+
+    private fun dgTitle(n: Int): String = when (n) {
+        1 -> "Ζώνη MRZ (βασικά στοιχεία)"
+        2 -> "Φωτογραφία προσώπου"
+        3 -> "Δακτυλικά αποτυπώματα"
+        4 -> "Ίριδα"
+        5 -> "Τυπωμένο πορτρέτο"
+        6 -> "Δεσμευμένο"
+        7 -> "Υπογραφή / σήμα"
+        8 -> "Χαρακτηριστικά δεδομένων"
+        9 -> "Χαρακτηριστικά δομής"
+        10 -> "Χαρακτηριστικά ουσίας"
+        11 -> "Πρόσθετα προσωπικά στοιχεία"
+        12 -> "Πρόσθετα στοιχεία εγγράφου"
+        13 -> "Προαιρετικά εθνικά στοιχεία"
+        14 -> "Πληροφορίες ασφαλείας"
+        15 -> "Κλειδί Active Authentication"
+        16 -> "Πρόσωπα επικοινωνίας"
+        else -> "Ομάδα δεδομένων $n"
+    }
+
+    private fun extraSections(
+        raw: Map<Int, ByteArray>, com: ByteArray?, cardAccess: Collection<SecurityInfo>, cardSecurity: ByteArray?,
+        sod: SODFile, csca: java.security.cert.X509Certificate?, iso: IsoDep, protocol: String,
+    ): List<Section> {
+        val out = mutableListOf<Section>()
+
+        // DG16: πρόσωπα επικοινωνίας σε περίπτωση ανάγκης
+        raw[16]?.let { b ->
+            val names = mapOf(0x5F50 to "Ημερομηνία καταχώρισης", 0x5F51 to "Όνομα", 0x5F52 to "Τηλέφωνο", 0x5F53 to "Διεύθυνση")
+            val f = Tlv.flatten(Tlv.parse(b)).filter { it.tag in names }.map { n ->
+                Field(names.getValue(n.tag), (Tlv.printable(n.value) ?: Tlv.hex(n.value)).replace('<', ' '), "DG16")
+            }
+            if (f.isNotEmpty()) out += Section("Πρόσωπα επικοινωνίας (DG16)", f)
+        }
+        // DG13 και άλλα χωρίς δημοσιευμένη δομή: εμφανίζονται αυτούσια
+        for (n in listOf(6, 8, 9, 10, 13)) {
+            val b = raw[n] ?: continue
+            out += Section(
+                "DG$n – ${dgTitle(n)}", tlvFields(b, "DG$n"),
+                "Τα δεδομένα εμφανίζονται όπως είναι γραμμένα στο chip (ελέγχονται με το SOD). Η σημασία των πεδίων ορίζεται από τη χώρα έκδοσης και δεν είναι δημοσιευμένη.",
+            )
+        }
+
+        // Πρωτόκολλα ασφαλείας
+        val sec = mutableListOf<Field>()
+        sec += Field("Πρωτόκολλο πρόσβασης που χρησιμοποιήθηκε", protocol, "σύνδεση")
+        cardAccess.forEach { sec += Field("Ασφάλεια (EF.CardAccess)", describe(it), "EF.CardAccess") }
+        raw[14]?.let { b ->
+            runCatching { DG14File(ByteArrayInputStream(b)).securityInfos.forEach { sec += Field("Ασφάλεια (DG14)", describe(it), "DG14") } }
+        }
+        raw[15]?.let { b ->
+            runCatching { sec += Field("Κλειδί Active Authentication", Authenticity.keyDescription(DG15File(ByteArrayInputStream(b)).publicKey), "DG15") }
+        }
+        cardSecurity?.let { sec += Field("EF.CardSecurity", "${it.size} bytes (υπάρχει)", "EF.CardSecurity") }
+        out += Section("Πρωτόκολλα ασφαλείας chip", sec)
+
+        // SOD και πιστοποιητικά
+        val sodF = mutableListOf<Field>()
+        runCatching { sodF += Field("Αλγόριθμος αποτυπωμάτων", sod.digestAlgorithm, "SOD") }
+        runCatching { sodF += Field("Αλγόριθμος υπογραφής", sod.digestEncryptionAlgorithm, "SOD") }
+        com?.let { c ->
+            runCatching {
+                val cf = COMFile(ByteArrayInputStream(c))
+                sodF += Field("Έκδοση LDS / Unicode", "${cf.getLDSVersion()} / ${cf.getUnicodeVersion()}", "EF.COM")
+            }
+        }
+        sod.dataGroupHashes.toSortedMap().forEach { (n, h) -> sodF += Field("Αποτύπωμα DG$n", Tlv.hex(h, ""), "SOD") }
+        out += Section("Υπογεγραμμένο αντικείμενο ασφαλείας (SOD)", sodF)
+        runCatching { sod.docSigningCertificate }.getOrNull()?.let {
+            out += Section("Πιστοποιητικό υπογραφής εγγράφου (Document Signer)", Authenticity.certFields(it, "SOD"))
+        }
+        if (csca != null) out += Section("Αρχή πιστοποίησης χώρας (CSCA)", Authenticity.certFields(csca, "Master List"))
+
+        // Τεχνικά chip
+        val t = mutableListOf<Field>()
+        runCatching { t += Field("UID", Tlv.hex(iso.tag.id, ":") + if (iso.tag.id.firstOrNull() == 0x08.toByte()) " (τυχαίο σε κάθε ανάγνωση – προστασία ιδιωτικότητας)" else "", "NFC") }
+        t += Field("Τεχνολογίες", Detector.techs(iso.tag).joinToString(", "), "NFC")
+        iso.historicalBytes?.let { t += Field("Historical bytes (NFC-A)", Tlv.hex(it), "ISO-DEP") }
+        iso.hiLayerResponse?.let { t += Field("Hi-layer response (NFC-B)", Tlv.hex(it), "ISO-DEP") }
+        t += Field("Μέγιστο μήκος εντολής", "${iso.maxTransceiveLength} bytes", "ISO-DEP")
+        t += Field("Extended length APDU", if (iso.isExtendedLengthApduSupported) "Ναι" else "Όχι", "ISO-DEP")
+        out += Section("Τεχνικά στοιχεία chip", t)
+        return out
+    }
+
+    /** Φύλλα TLV ως πεδία: κείμενο αν είναι εκτυπώσιμο, αλλιώς hex. */
+    private fun tlvFields(b: ByteArray, source: String): List<Field> {
+        val leaves = Tlv.flatten(Tlv.parse(b)).filter { !it.constructed }
+        if (leaves.isEmpty()) return listOf(Field("Περιεχόμενο", "${b.size} bytes (δείτε «Ακατέργαστα δεδομένα»)", source))
+        return leaves.take(60).map { n ->
+            val v = Tlv.printable(n.value) ?: (Tlv.hex(n.value.copyOf(minOf(n.value.size, 64))) + if (n.value.size > 64) " …" else "")
+            Field("Ετικέτα ${n.tagHex}", v, source)
+        }
+    }
+
+    private fun describe(si: SecurityInfo): String {
+        val oid = runCatching { si.protocolOIDString }.getOrNull() ?: si.objectIdentifier
+        return when (si) {
+            is PACEInfo -> "PACE v${si.version} · $oid · ${paceParam(si.parameterId)}"
+            is ChipAuthenticationInfo -> "Chip Authentication v${si.version} · $oid" + (si.keyId?.let { " · κλειδί $it" } ?: "")
+            is ChipAuthenticationPublicKeyInfo -> "Κλειδί Chip Authentication · ${Authenticity.keyDescription(si.subjectPublicKey)}" + (si.keyId?.let { " · κλειδί $it" } ?: "")
+            is ActiveAuthenticationInfo -> "Active Authentication · υπογραφή ${si.signatureAlgorithmOID}"
+            is TerminalAuthenticationInfo -> "Terminal Authentication (EAC) v${si.version} · $oid"
+            else -> oid
+        }
+    }
+
+    private fun paceParam(id: java.math.BigInteger?): String = when (id?.toInt()) {
+        0 -> "1024-bit MODP"; 1 -> "2048-bit MODP/224"; 2 -> "2048-bit MODP/256"
+        8 -> "NIST P-192"; 9 -> "BrainpoolP192r1"; 10 -> "NIST P-224"; 11 -> "BrainpoolP224r1"
+        12 -> "NIST P-256"; 13 -> "BrainpoolP256r1"; 14 -> "BrainpoolP320r1"; 15 -> "NIST P-384"
+        16 -> "BrainpoolP384r1"; 17 -> "BrainpoolP512r1"; 18 -> "NIST P-521"
+        null -> "—"; else -> "παράμετροι $id"
     }
 
     // ---------------------------------------------------------------- έλεγχοι

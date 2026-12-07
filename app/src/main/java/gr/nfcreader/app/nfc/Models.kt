@@ -19,6 +19,15 @@ data class CheckResult(val status: Check, val detail: String = "")
 /** Ένα πεδίο προς εμφάνιση: όνομα, τιμή και από πού διαβάστηκε (π.χ. «DG1»). */
 data class Field(val label: String, val value: String, val source: String)
 
+/** Ομάδα πεδίων με τίτλο (π.χ. «Πιστοποιητικό υπογραφής»). */
+data class Section(val title: String, val fields: List<Field>, val note: String = "")
+
+/** Ακατέργαστο αρχείο/απάντηση του chip, όπως ακριβώς διαβάστηκε. */
+class RawFile(val name: String, val description: String, val bytes: ByteArray, val note: String = "")
+
+/** Πρόσθετη εικόνα από το chip (π.χ. δεύτερη φωτογραφία, εικόνα όψης εγγράφου). */
+class NamedImage(val title: String, val bitmap: Bitmap)
+
 sealed interface ReadResult {
     /** Ηλεκτρονικό διαβατήριο / ταυτότητα (ICAO 9303). */
     data class Mrtd(
@@ -35,6 +44,10 @@ sealed interface ReadResult {
         val chipAuth: CheckResult,
         val activeAuth: CheckResult,
         val warnings: List<String>,
+        val mrzText: String = "",
+        val images: List<NamedImage> = emptyList(),
+        val sections: List<Section> = emptyList(),
+        val rawFiles: List<RawFile> = emptyList(),
     ) : ReadResult
 
     /** Κάρτα πληρωμών (EMV contactless). */
@@ -47,10 +60,19 @@ sealed interface ReadResult {
         val transactions: List<String>,
         val pinTriesLeft: Int?,
         val notes: List<String>,
+        val sections: List<Section> = emptyList(),
     ) : ReadResult
 
     /** Chip που δεν υποστηρίζεται: μόνο τεχνικά στοιχεία, ΚΑΝΕΝΑ μη επιβεβαιωμένο προσωπικό δεδομένο. */
-    data class Unsupported(val techs: List<String>, val uid: String?, val technical: List<Field>, val reason: String) : ReadResult
+    data class Unsupported(
+        val techs: List<String>,
+        val uid: String?,
+        val technical: List<Field>,
+        val reason: String,
+        val title: String = "Άγνωστο chip",
+        val sections: List<Section> = emptyList(),
+        val rawFiles: List<RawFile> = emptyList(),
+    ) : ReadResult
 }
 
 class NeedsKeyException : Exception("Χρειάζεται κλειδί πρόσβασης (CAN ή MRZ)")

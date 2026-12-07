@@ -57,8 +57,18 @@ object Authenticity {
         return out
     }
 
-    /** Επιστρέφει (υπογραφή SOD, αλυσίδα CSCA). */
-    fun verifySod(context: Context, sod: SODFile, sodBytes: ByteArray): Pair<CheckResult, CheckResult> {
+    /** Αποτέλεσμα ελέγχου SOD: υπογραφή, αλυσίδα και (αν βρέθηκε) το πιστοποιητικό CSCA της χώρας. */
+    data class SodCheck(val signature: CheckResult, val chain: CheckResult, val csca: X509Certificate?)
+
+    fun verifySod(context: Context, sod: SODFile, sodBytes: ByteArray): SodCheck {
+        var found: X509Certificate? = null
+        val (a, b) = verifySodInner(context, sod, sodBytes) { found = it }
+        return SodCheck(a, b, found)
+    }
+
+    private fun verifySodInner(
+        context: Context, sod: SODFile, sodBytes: ByteArray, onCsca: (X509Certificate) -> Unit,
+    ): Pair<CheckResult, CheckResult> {
         val ds: X509Certificate = try {
             sod.docSigningCertificate ?: return CheckResult(Check.NOT_AVAILABLE, "Το SOD δεν περιέχει πιστοποιητικό υπογραφής.") to
                 CheckResult(Check.NOT_CHECKED, "Χωρίς πιστοποιητικό υπογραφής δεν ελέγχεται η αλυσίδα.")
@@ -87,6 +97,7 @@ object Authenticity {
                 val issuer = candidates.firstOrNull { c -> runCatching { ds.verify(c.publicKey, bc); true }.getOrDefault(false) }
                 when {
                     issuer != null -> {
+                        onCsca(issuer)
                         val dsValidity = runCatching { ds.checkValidity(Date()); "" }.getOrElse { " Το πιστοποιητικό υπογραφής έχει λήξει (φυσιολογικό για παλαιότερα έγγραφα)." }
                         CheckResult(Check.PASSED, "Πιστοποιήθηκε από την αρχή «${shortName(issuer)}».$dsValidity")
                     }
@@ -124,6 +135,30 @@ object Authenticity {
             l
         }
         return b.copyOfRange(i, minOf(b.size, i + len))
+    }
+
+    /** Τα στοιχεία ενός πιστοποιητικού X.509 σε αναγνώσιμη μορφή. */
+    fun certFields(c: X509Certificate, source: String): List<Field> {
+        val df = java.text.SimpleDateFormat("dd/MM/yyyy", java.util.Locale.ROOT)
+        val f = ArrayList<Field>()
+        f += Field("Κάτοχος πιστοποιητικού", c.subjectX500Principal.name, source)
+        f += Field("Εκδότης", c.issuerX500Principal.name, source)
+        f += Field("Σειριακός αριθμός", c.serialNumber.toString(16).uppercase(), source)
+        f += Field("Ισχύει από – έως", df.format(c.notBefore) + " – " + df.format(c.notAfter) +
+            (if (runCatching { c.checkValidity(Date()); true }.getOrDefault(false)) " (σε ισχύ)" else " (εκτός ισχύος σήμερα)"), source)
+        f += Field("Αλγόριθμος υπογραφής", c.sigAlgName, source)
+        f += Field("Δημόσιο κλειδί", keyDescription(c.publicKey), source)
+        f += Field("Έκδοση X.509", "v${c.version}", source)
+        runCatching {
+            f += Field("Αποτύπωμα SHA-256", Tlv.hex(java.security.MessageDigest.getInstance("SHA-256").digest(c.encoded), ":"), source)
+        }
+        return f
+    }
+
+    fun keyDescription(k: PublicKey): String = when (k) {
+        is RSAPublicKey -> "RSA ${k.modulus.bitLength()} bit"
+        is ECPublicKey -> "ECDSA ${k.params.curve.field.fieldSize} bit"
+        else -> "${k.algorithm} (${k.format})"
     }
 
     private fun shortName(c: X509Certificate, issuer: Boolean = false): String {
