@@ -72,8 +72,8 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
                         }
                     }
                     DocKind.PAYMENT -> {
-                        progress("Ανάγνωση κάρτας πληρωμών…", 0.3f)
-                        show(Screen.Result(EmvReader.read(iso)))
+                        progress("Ανάγνωση κάρτας πληρωμών – κρατήστε την ακίνητη…", 0.3f)
+                        show(Screen.Result(EmvReader.read(iso) { step, p -> progress(step, p) }))
                     }
                     DocKind.UNKNOWN -> {
                         progress("Ανάγνωση chip…", 0.3f)
@@ -84,15 +84,25 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: MrtdReader.AccessDenied) {
                 show(Screen.Error(e.message ?: "", needsKey = true))
             } catch (e: TagLostException) {
-                show(Screen.Error("Η επαφή με το chip χάθηκε. Κρατήστε το έγγραφο ακίνητο στο πίσω μέρος του κινητού μέχρι να ολοκληρωθεί η ανάγνωση και δοκιμάστε ξανά."))
+                show(Screen.Error(LOST_HELP))
             } catch (e: IOException) {
+                if (e.message?.contains("lost", ignoreCase = true) == true) { show(Screen.Error(LOST_HELP)); return@launch }
                 show(Screen.Error("Πρόβλημα επικοινωνίας με το chip (${e.message ?: e.javaClass.simpleName}). Δοκιμάστε ξανά, χωρίς θήκη και πιο σταθερά."))
             } catch (e: Exception) {
+                if (e.message?.contains("lost", ignoreCase = true) == true) { show(Screen.Error(LOST_HELP)); return@launch }
                 show(Screen.Error("Η ανάγνωση απέτυχε: ${e.message ?: e.javaClass.simpleName}"))
             } finally {
                 busy = false
             }
         }
+    }
+
+    private companion object {
+        const val LOST_HELP = "Η επαφή με το chip χάθηκε πριν ολοκληρωθεί η ανάγνωση. Δοκιμάστε ξανά:\n" +
+            "• Βγάλτε την κάρτα από το πορτοφόλι/θήκη – δύο κάρτες μαζί μπερδεύουν το NFC.\n" +
+            "• Ακουμπήστε την επίπεδα στο πίσω μέρος, στο σημείο της κεραίας NFC (συνήθως στη μέση ή κάτω από την κάμερα).\n" +
+            "• Μην την κουνάτε μέχρι να εμφανιστούν τα στοιχεία (1–3 δευτ. για κάρτες, 5–15 για διαβατήρια).\n" +
+            "• Βγάλτε τη θήκη του κινητού αν είναι χοντρή ή έχει μέταλλο/μαγνήτη."
     }
 
     private fun progress(step: String, p: Float) = _state.update { it.copy(screen = Screen.Reading(step, p)) }

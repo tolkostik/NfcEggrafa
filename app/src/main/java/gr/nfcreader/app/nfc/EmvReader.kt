@@ -27,17 +27,39 @@ object EmvReader {
         override fun getAt(): ByteArray = iso.historicalBytes ?: iso.hiLayerResponse ?: ByteArray(0)
     }
 
-    fun read(iso: IsoDep): ReadResult.PaymentCard {
-        iso.timeout = 5_000
-        val config = EmvTemplate.Config()
-            .setContactLess(true)
-            .setReadAllAids(true)
-            .setReadTransactions(true)
-            .setRemoveDefaultParsers(false)
-            .setReadAt(true)
+    private fun config(full: Boolean) = EmvTemplate.Config()
+        .setContactLess(true)
+        .setReadAllAids(full)
+        .setReadTransactions(full)
+        .setRemoveDefaultParsers(false)
+        .setReadAt(!full)
+
+    /**
+     * Ανάγνωση σε δύο φάσεις, ώστε μια σύντομη επαφή να αρκεί:
+     *  1. Γρήγορη: μόνο η κύρια εφαρμογή (αριθμός, λήξη) – λίγες εντολές, λιγότερο από 1 δευτ.
+     *  2. Πλήρης: όλες οι εφαρμογές και το ιστορικό συναλλαγών. Αν χαθεί η επαφή εδώ, κρατάμε τα στοιχεία της φάσης 1.
+     * Αν χαθεί η επαφή ακόμα και στη φάση 1, εμφανίζονται όσα πρόλαβαν να διαβαστούν.
+     */
+    fun read(iso: IsoDep, onPhase: (String, Float) -> Unit = { _, _ -> }): ReadResult.PaymentCard {
+        iso.timeout = 10_000
         val provider = Provider(iso)
-        val parser = EmvTemplate.Builder().setProvider(provider).setConfig(config).build()
-        val card = parser.readEmvCard() ?: throw IOException("Η κάρτα δεν απάντησε")
+        val quick = try {
+            EmvTemplate.Builder().setProvider(provider).setConfig(config(false)).build().readEmvCard()
+        } catch (e: Exception) {
+            return partialFromTlv(provider.responses, iso) ?: throw e
+        }
+        if (quick == null || (quick.cardNumber == null && provider.responses.isEmpty())) {
+            return partialFromTlv(provider.responses, iso) ?: throw IOException("Η κάρτα δεν απάντησε")
+        }
+        onPhase("Ανάγνωση συναλλαγών και λοιπών εφαρμογών…", 0.6f)
+        var lostLate = false
+        val card = try {
+            EmvTemplate.Builder().setProvider(provider).setConfig(config(true)).build().readEmvCard()
+                ?.takeIf { it.cardNumber != null } ?: quick
+        } catch (e: Exception) {
+            lostLate = true
+            quick
+        }
 
         val pan = card.cardNumber?.filter { it.isDigit() }.orEmpty()
         val masked = when {
@@ -60,6 +82,7 @@ object EmvReader {
         }
         val pinTries = card.applications.orEmpty().map { it.leftPinTry }.firstOrNull { it > 0 }
         val notes = mutableListOf<String>()
+        if (lostLate) notes += "Η επαφή με την κάρτα χάθηκε πριν διαβαστούν οι συναλλαγές και οι υπόλοιπες εφαρμογές. Τα βασικά στοιχεία είναι πλήρη. Για τα υπόλοιπα, ακουμπήστε ξανά και κρατήστε την κάρτα ακίνητη 2–3 δευτερόλεπτα."
         if (holder == null) notes += "Οι περισσότερες contactless κάρτες δεν αποθηκεύουν το όνομα του κατόχου στο chip."
         notes += "CVV και PIN δεν υπάρχουν στο chip· ο πλήρης αριθμός δεν εμφανίζεται για λόγους ασφαλείας."
         card.state?.let { if (it.name == "LOCKED") notes += "Η κάρτα αναφέρει ότι είναι κλειδωμένη." }
@@ -75,6 +98,42 @@ object EmvReader {
             notes = notes,
             sections = sections(provider.responses, iso),
         )
+    }
+
+    /** Όταν χαθεί η επαφή νωρίς: βασικά στοιχεία απευθείας από τις απαντήσεις που πρόλαβαν να έρθουν. */
+    private fun partialFromTlv(responses: List<ByteArray>, iso: IsoDep): ReadResult.PaymentCard? {
+        val tags = LinkedHashMap<Int, ByteArray>()
+        responses.forEach { r -> Tlv.flatten(Tlv.parse(r)).filter { !it.constructed }.forEach { n -> tags.putIfAbsent(n.tag, n.value) } }
+        val panHex = tags[0x5A]?.let { Tlv.hex(it, "") }
+            ?: tags[0x57]?.let { Tlv.hex(it, "").substringBefore('D') }
+            ?: return null
+        val pan = panHex.trimEnd('F').filter { it.isDigit() }
+        if (pan.length < 12) return null
+        val expiry = tags[0x5F24]?.let { Tlv.hex(it, "") }?.takeIf { it.length == 6 }?.let { "${it.substring(2, 4)}/20${it.substring(0, 2)}" }
+            ?: tags[0x57]?.let { Tlv.hex(it, "").substringAfter('D', "") }?.takeIf { it.length >= 4 }?.let { "${it.substring(2, 4)}/20${it.substring(0, 2)}" }
+        val label = (tags[0x9F12] ?: tags[0x50])?.let { Tlv.printable(it) }
+        return ReadResult.PaymentCard(
+            scheme = label ?: schemeFromPan(pan),
+            maskedPan = pan.take(6).chunked(4).joinToString(" ") + "•• •••• " + pan.takeLast(4),
+            expiry = expiry,
+            holder = tags[0x5F20]?.let { Tlv.printable(it) }?.replace('/', ' ')?.trim()?.ifEmpty { null },
+            applications = listOfNotNull(tags[0x4F]?.let { (label?.let { l -> "$l · " } ?: "") + Tlv.hex(it, "") }),
+            transactions = emptyList(),
+            pinTriesLeft = null,
+            notes = listOf(
+                "Η επαφή με την κάρτα χάθηκε νωρίς· εμφανίζονται όσα πρόλαβαν να διαβαστούν. Ακουμπήστε ξανά και κρατήστε την ακίνητη για πλήρη στοιχεία.",
+                "CVV και PIN δεν υπάρχουν στο chip· ο πλήρης αριθμός δεν εμφανίζεται για λόγους ασφαλείας.",
+            ),
+            sections = sections(responses, iso),
+        )
+    }
+
+    private fun schemeFromPan(pan: String): String = when {
+        pan.startsWith("4") -> "Visa"
+        (pan.take(2).toIntOrNull() ?: 0) in 51..55 || (pan.take(4).toIntOrNull() ?: 0) in 2221..2720 -> "Mastercard"
+        pan.startsWith("34") || pan.startsWith("37") -> "American Express"
+        pan.startsWith("50") || (pan.take(2).toIntOrNull() ?: 0) in 56..69 -> "Maestro"
+        else -> "Κάρτα πληρωμών (EMV)"
     }
 
     /** Ετικέτες που περιέχουν τον πλήρη αριθμό κάρτας ή δεδομένα μαγνητικής ταινίας: ΔΕΝ εμφανίζονται. */
