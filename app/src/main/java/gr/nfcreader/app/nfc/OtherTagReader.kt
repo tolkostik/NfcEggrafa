@@ -85,13 +85,27 @@ object OtherTagReader {
             }
         }
 
+        if (NfcF.get(tag) != null) {
+            runCatching { Felica.read(tag) }.getOrNull()?.let { (secs, rs) -> sections += secs; raws += rs }
+        }
+
         // ---------------------------------------------------------- έξυπνη κάρτα ISO 7816
         if (iso != null) {
+            runCatching { if (!iso.isConnected) iso.connect() }
+            runCatching { Desfire.read(iso) }.getOrNull()?.let { (secs, rs) ->
+                title = "MIFARE DESFire"
+                sections += secs; raws += rs
+            }
             runCatching { readSmartCard(iso) }.getOrNull()?.let { (f, rs) ->
-                if (f.isNotEmpty()) sections += Section("Εφαρμογές έξυπνης κάρτας", f,
+                if (f.isNotEmpty()) sections += Section("Εφαρμογές έξυπνης κάρτας (EF.DIR)", f,
                     "Η κάρτα δηλώνει αυτές τις εφαρμογές. Το περιεχόμενό τους προστατεύεται με ειδικό ή μη δημοσιευμένο πρωτόκολλο και δεν διαβάζεται.")
                 raws += rs
             }
+            runCatching { CardExtras.probeApplications(iso) }.getOrNull()?.let {
+                sections += it
+                if (title == "Chip NFC") title = "Έξυπνη κάρτα ISO 7816"
+            }
+            runCatching { CardExtras.cplc(iso) }.getOrNull()?.let { sections += it }
         }
 
         if (reason.isEmpty()) reason = when {
@@ -152,7 +166,10 @@ object OtherTagReader {
         val ul = MifareUltralight.get(tag)
         ul.connect()
         val mem = ByteArrayOutputStream()
+        val info = mutableListOf<Field>()
         try {
+            // Πρώτα η έκδοση: μετά από αποτυχημένη ανάγνωση σελίδας το chip «κοιμάται» και δεν απαντά σε άλλες εντολές
+            readNtagInfo(ul, info)
             var page = 0
             while (page < 256) {
                 val b = try { ul.readPages(page) } catch (e: Exception) { null } ?: break
@@ -166,10 +183,35 @@ object OtherTagReader {
         }
         val bytes = mem.toByteArray()
         val f = mutableListOf<Field>()
+        f += info
         f += Field("Τύπος", when (ul.type) { MifareUltralight.TYPE_ULTRALIGHT -> "Ultralight"; MifareUltralight.TYPE_ULTRALIGHT_C -> "Ultralight C"; else -> "Ultralight/NTAG" }, "MIFARE")
         f += Field("Αναγνώσιμη μνήμη", "${bytes.size} bytes (${bytes.size / 4} σελίδες)", "MIFARE")
         if (bytes.size >= 16) f += Field("Capability container (σελίδα 3)", Tlv.hex(bytes.copyOfRange(12, 16)), "MIFARE")
         return f to bytes
+    }
+
+    /** NTAG / Ultralight EV1: έκδοση chip, υπογραφή γνησιότητας NXP, μετρητής αναγνώσεων. */
+    private fun readNtagInfo(ul: MifareUltralight, f: MutableList<Field>) {
+        val v = runCatching { ul.transceive(byteArrayOf(0x60)) }.getOrNull()
+        if (v != null && v.size >= 8) {
+            val vendor = if (v[1] == 0x04.toByte()) "NXP" else "κωδικός %02X".format(v[1])
+            val product = when (v[2].toInt() to (v[6].toInt() and 0xFF)) {
+                4 to 0x0F -> "NTAG213 (144 bytes)"; 4 to 0x11 -> "NTAG215 (504 bytes)"; 4 to 0x13 -> "NTAG216 (888 bytes)"
+                4 to 0x0B -> "NTAG210"; 4 to 0x0E -> "NTAG212"; 3 to 0x0B -> "Ultralight EV1 (48 bytes)"; 3 to 0x0E -> "Ultralight EV1 (128 bytes)"
+                else -> "τύπος %02X/%02X, μνήμη %02X".format(v[2], v[3], v[6])
+            }
+            f += Field("Chip", "$vendor $product", "GET_VERSION")
+            f += Field("Έκδοση", "${v[4]}.${v[5]}", "GET_VERSION")
+            runCatching { ul.transceive(byteArrayOf(0x3C, 0x00)) }.getOrNull()?.takeIf { it.size >= 32 }?.let {
+                f += Field("Υπογραφή γνησιότητας (ECC)", Tlv.hex(it.copyOf(32), ""), "READ_SIG")
+            }
+            runCatching { ul.transceive(byteArrayOf(0x39, 0x02)) }.getOrNull()?.takeIf { it.size >= 3 }?.let {
+                val n = (it[0].toInt() and 0xFF) or ((it[1].toInt() and 0xFF) shl 8) or ((it[2].toInt() and 0xFF) shl 16)
+                f += Field("Μετρητής αναγνώσεων NFC", n.toString(), "READ_CNT")
+            }
+        }
+        // Επανασύνδεση: αν κάποια εντολή δεν υποστηρίζεται, το chip χρειάζεται νέα ενεργοποίηση για τη συνέχεια
+        runCatching { ul.close(); ul.connect() }
     }
 
     // ---------------------------------------------------------- MIFARE Classic

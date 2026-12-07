@@ -60,6 +60,13 @@ object EmvReader {
             lostLate = true
             quick
         }
+        // Φάση 3 (προαιρετική): πρόσθετα δημόσια στοιχεία. Αν χαθεί η επαφή, απλώς παραλείπονται.
+        var cplc: Section? = null
+        if (!lostLate) {
+            onPhase("Ανάγνωση πρόσθετων στοιχείων…", 0.85f)
+            runCatching { extras(iso, provider.responses) }
+            cplc = runCatching { CardExtras.cplc(iso) }.getOrNull()
+        }
 
         val pan = card.cardNumber?.filter { it.isDigit() }.orEmpty()
         val masked = when {
@@ -96,8 +103,31 @@ object EmvReader {
             transactions = tx,
             pinTriesLeft = pinTries,
             notes = notes,
-            sections = sections(provider.responses, iso),
+            sections = sections(provider.responses, iso) + listOfNotNull(cplc),
         )
+    }
+
+    /** Στοιχεία που η κάρτα δίνει με GET DATA (μετρητές, όρια) και εγγραφές εκτός του AFL. */
+    private val GET_DATA_TAGS = listOf(
+        0x9F17, 0x9F36, 0x9F13, 0x9F4F, 0x9F5D, 0x9F50, 0x9F51, 0x9F52, 0x9F53, 0x9F54, 0x9F56, 0x9F58, 0x9F59,
+        0x9F5C, 0x9F72, 0x9F75, 0x9F77, 0x9F78, 0x9F79, 0xDF60, 0xDF61, 0xDF62,
+    )
+
+    private fun extras(iso: IsoDep, out: MutableList<ByteArray>) {
+        for (t in GET_DATA_TAGS) {
+            val r = iso.transceive(byteArrayOf(0x80.toByte(), 0xCA.toByte(), (t shr 8).toByte(), t.toByte(), 0x00))
+            if (CardExtras.ok(r) && r.size > 2) out += r.copyOf(r.size - 2)
+        }
+        // Εγγραφές SFI 1–10: όσες υπάρχουν και δεν τις διάβασε ήδη η βιβλιοθήκη (π.χ. αρχεία εκδότη, πιστότητας)
+        val seen = out.map { Tlv.hex(it, "") }.toHashSet()
+        for (sfi in 1..10) {
+            for (rec in 1..10) {
+                val r = iso.transceive(byteArrayOf(0x00, 0xB2.toByte(), rec.toByte(), ((sfi shl 3) or 4).toByte(), 0x00))
+                if (!CardExtras.ok(r)) break
+                val b = r.copyOf(r.size - 2)
+                if (seen.add(Tlv.hex(b, ""))) out += b
+            }
+        }
     }
 
     /** Όταν χαθεί η επαφή νωρίς: βασικά στοιχεία απευθείας από τις απαντήσεις που πρόλαβαν να έρθουν. */
@@ -159,7 +189,14 @@ object EmvReader {
         0x9F0F to "IAC – online", 0x9F14 to "Κάτω όριο offline", 0x9F23 to "Άνω όριο offline", 0x9F27 to "Κρυπτογραφικός τύπος",
         0x9F7C to "Δεδομένα εκδότη (customer exclusive)", 0xBF0C to "Πρόσθετα δεδομένα εκδότη (FCI)", 0x84 to "Όνομα DF",
         0x9F0A to "Προσδιοριστικά εφαρμογής", 0x9F6D to "Έκδοση Mag-stripe", 0x9F67 to "NATC",
-        0x9F5B to "Αποτελέσματα script", 0x9F54 to "Όριο συσσωρευτικού ποσού", 0x5F2A to "Νόμισμα συναλλαγής",
+        0x9F5B to "Αποτελέσματα script", 0x9F50 to "Διαθέσιμο όριο offline", 0x9F52 to "Προεπιλεγμένη ενέργεια εφαρμογής (ADA)",
+        0x9F53 to "Όριο διαδοχικών συναλλαγών (διεθνές)", 0x9F56 to "Δείκτης αυθεντικοποίησης εκδότη", 0x9F58 to "Κάτω όριο διαδοχικών offline",
+        0x9F59 to "Άνω όριο διαδοχικών offline", 0x9F5C to "Ανώτατο συσσωρευτικό offline", 0x9F72 to "Όριο διαδοχικών (διεθνές)",
+        0x9F75 to "Συσσωρευτικό όριο (διπλό νόμισμα)", 0x9F77 to "Ανώτατο όριο VLP", 0x9F78 to "Όριο μίας συναλλαγής VLP",
+        0x9F79 to "Υπόλοιπο VLP", 0x9F4E to "Όνομα/τοποθεσία εμπόρου", 0x9F02 to "Ποσό συναλλαγής", 0x9A to "Ημερομηνία συναλλαγής",
+        0x9C to "Τύπος συναλλαγής", 0x9F21 to "Ώρα συναλλαγής", 0x9F1A to "Χώρα τερματικού", 0x9F03 to "Άλλο ποσό",
+        0x9F45 to "Κωδικός αυθεντικοποίησης δεδομένων", 0x9F4C to "ICC dynamic number", 0x9F24 to "Αναφορά λογαριασμού πληρωμών (PAR)",
+        0x9F19 to "Token requestor ID", 0x9F25 to "Τελευταία 4 ψηφία PAN", 0x9F63 to "PUNATC", 0x9F64 to "NATC (Track1)", 0x9F54 to "Όριο συσσωρευτικού ποσού", 0x5F2A to "Νόμισμα συναλλαγής",
     )
 
     private fun sections(responses: List<ByteArray>, iso: IsoDep): List<Section> {

@@ -92,6 +92,9 @@ class MrtdReader(
         }
         // EF.CardSecurity (μόνο μετά από PACE, στο κύριο αρχείο): υπογεγραμμένες πληροφορίες ασφαλείας του chip
         val cardSecurityBytes = if (paceOk) runCatching { service.getInputStream(0x011D.toShort()).use { it.readBytes() } }.getOrNull() else null
+        // EF.DIR (κατάλογος εφαρμογών του chip, π.χ. ψηφιακή υπογραφή) και EF.ATR/INFO, μέσα από το ασφαλές κανάλι
+        val efDirBytes = if (paceOk) runCatching { service.getInputStream(0x2F00.toShort()).use { it.readBytes() } }.getOrNull() else null
+        val efAtrBytes = if (paceOk) runCatching { service.getInputStream(0x2F01.toShort()).use { it.readBytes() } }.getOrNull() else null
         service.sendSelectApplet(paceOk)
         if (!paceOk) {
             if (key !is AccessKey.Mrz) {
@@ -209,10 +212,21 @@ class MrtdReader(
             else -> "Έγγραφο ICAO (${mrz.documentCode.trim()})"
         }
         addDerived(mrz, fields)
+        efDirBytes?.let { b ->
+            val apps = Tlv.parse(b).filter { it.tag == 0x61 }.map { app ->
+                val aid = app.children.firstOrNull { it.tag == 0x4F }?.value?.let { Tlv.hex(it, "") }
+                val label = app.children.firstOrNull { it.tag == 0x50 }?.value?.let { Tlv.printable(it) }
+                Field(label ?: "Εφαρμογή", "AID " + (aid ?: "—") + aidHint(aid.orEmpty()), "EF.DIR")
+            }
+            if (apps.isNotEmpty()) sections += Section("Άλλες εφαρμογές στο chip", apps,
+                "Το chip δηλώνει και αυτές τις εφαρμογές (π.χ. ψηφιακή υπογραφή, ηλεκτρονική ταυτοποίηση). Χρειάζονται PIN ή κρατική εξουσιοδότηση και δεν διαβάζονται.")
+        }
         sections += extraSections(raw, comBytes, cardAccessInfos, cardSecurityBytes, sod, sodCheck.csca, isoDep, protocol)
         val rawFiles = buildList {
             cardAccessBytes?.let { add(RawFile("EF.CardAccess", "Παράμετροι PACE (δημόσιο αρχείο)", it)) }
             cardSecurityBytes?.let { add(RawFile("EF.CardSecurity", "Υπογεγραμμένες πληροφορίες ασφαλείας chip", it)) }
+            efDirBytes?.let { add(RawFile("EF.DIR", "Κατάλογος εφαρμογών του chip", it)) }
+            efAtrBytes?.let { add(RawFile("EF.ATR/INFO", "Δυνατότητες chip (μέγεθος buffer κ.λπ.)", it)) }
             comBytes?.let { add(RawFile("EF.COM", "Κατάλογος ομάδων δεδομένων", it)) }
             add(RawFile("EF.SOD", "Ψηφιακά υπογεγραμμένα αποτυπώματα (Document Security Object)", sodBytes))
             raw.forEach { (n, b) -> add(RawFile("DG$n", dgTitle(n), b)) }
@@ -303,6 +317,15 @@ class MrtdReader(
                 f += Field("Ισχύς", if (days >= 0) "Σε ισχύ – λήγει σε $days ημέρες" else "ΕΧΕΙ ΛΗΞΕΙ πριν από ${-days} ημέρες", "υπολογισμός")
             }
         }
+    }
+
+    private fun aidHint(aid: String): String = when {
+        aid.startsWith("A0000002471001") -> " (ICAO eMRTD)"
+        aid.startsWith("E80704007F00070302") -> " (eID)"
+        aid.startsWith("A000000167455349474E") -> " (eSign – ψηφιακή υπογραφή)"
+        aid.startsWith("A0000002480400") -> " (mDL)"
+        aid.startsWith("A000000063") || aid.contains("504B43532D3135") -> " (PKCS#15 – πιστοποιητικά)"
+        else -> ""
     }
 
     private fun dgTitle(n: Int): String = when (n) {
